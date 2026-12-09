@@ -25,17 +25,58 @@ static void usage(void)
             "       client <host> <port> status|cancel|fetch <id>\n");
 }
 
-/* SUBMIT <timeout> <prio> <cmd>  ->  "<id>" or "ERR <text>".
- * TODO(protocol owner):
- *   send_line(fd, MSG_SUBMIT " %ld %ld %s", timeout, prio, cmd)
- *   recv_line: != 1 -> "client: connection lost" on stderr, EXIT_USAGE
- *   "ERR ..."       -> "client: ..." on stderr, EXIT_USAGE
- *   otherwise       -> print the id, EXIT_OK */
+/* Read the server's one answer line into line[PROTO_LINE].
+ * recv_line() gives 0 when the server closed before answering and -1 when
+ * it closed in the middle of the line (or the line is too long): for the
+ * client both mean the answer is lost. Returns 0, or EXIT_USAGE after
+ * printing the message. */
+static int read_answer(int fd, char *line)
+{
+    if (recv_line(fd, line, PROTO_LINE) != 1) {
+        fprintf(stderr, "client: connection lost\n");
+        return EXIT_USAGE;
+    }
+    return 0;
+}
+
+/* "ERR <text>" is the server refusing the request: "client: <text>" goes to
+ * stderr and the exit code is EXIT_USAGE. Returns 1 if line was an ERR. */
+static int is_err(const char *line)
+{
+    size_t n = strlen(MSG_ERR);
+
+    if (strncmp(line, MSG_ERR, n) != 0 || (line[n] != ' ' && line[n] != '\0'))
+        return 0;
+    fprintf(stderr, "client: %s\n", line[n] == ' ' ? line + n + 1 : "server error");
+    return 1;
+}
+
+/* The contract line on stdout. stdout may be a closed pipe: check it. */
+static int print_line(const char *line)
+{
+    if (printf("%s\n", line) < 0 || fflush(stdout) == EOF) {
+        perror("client: stdout");
+        return EXIT_USAGE;
+    }
+    return EXIT_OK;
+}
+
+/* SUBMIT <timeout> <prio> <cmd>  ->  "<id>" (exit 0) or "ERR <text>" (exit 4).
+ * The server journals the job BEFORE it answers, so once we print the id the
+ * job is never lost (Details 2 §2). */
 static int do_submit(int fd, const char *cmd, long timeout, long prio)
 {
-    (void)fd; (void)cmd; (void)timeout; (void)prio;
-    fprintf(stderr, "client: submit is not implemented yet\n");
-    return EXIT_USAGE;
+    char line[PROTO_LINE];
+
+    if (send_line(fd, MSG_SUBMIT " %ld %ld %s", timeout, prio, cmd) != 0) {
+        fprintf(stderr, "client: connection lost\n");
+        return EXIT_USAGE;
+    }
+    if (read_answer(fd, line) != 0)
+        return EXIT_USAGE;
+    if (is_err(line))
+        return EXIT_USAGE;
+    return print_line(line);
 }
 
 /* STATUS <id>  ->  "<id> <STATE>" (exit 0) or "<id> UNKNOWN" (exit 2).
