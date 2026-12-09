@@ -51,6 +51,30 @@ static int is_err(const char *line)
     return 1;
 }
 
+/* 1 if line is "<something> <word>": every answer ends in its state word. */
+static int ends_with(const char *line, const char *word)
+{
+    size_t n = strlen(line), w = strlen(word);
+
+    return n > w && line[n - w - 1] == ' ' && strcmp(line + n - w, word) == 0;
+}
+
+/* Send "<VERB> <id>" and read the one answer line into line[PROTO_LINE].
+ * A server that died after accept() shows up in send_line() as EPIPE
+ * (SIGPIPE is ignored): the same "connection lost". */
+static int ask(int fd, const char *verb, const char *id, char *line)
+{
+    if (send_line(fd, "%s %s", verb, id) != 0) {
+        fprintf(stderr, "client: connection lost\n");
+        return EXIT_USAGE;
+    }
+    if (read_answer(fd, line) != 0)
+        return EXIT_USAGE;
+    if (is_err(line))
+        return EXIT_USAGE;
+    return 0;
+}
+
 /* The contract line on stdout. stdout may be a closed pipe: check it. */
 static int print_line(const char *line)
 {
@@ -80,22 +104,40 @@ static int do_submit(int fd, const char *cmd, long timeout, long prio)
 }
 
 /* STATUS <id>  ->  "<id> <STATE>" (exit 0) or "<id> UNKNOWN" (exit 2).
- * TODO(protocol owner): print the answer line as it is; the exit code
- * comes from its ending (ANS_UNKNOWN). */
+ * The server sends exactly the line we print; only the exit code is ours. */
 static int do_status(int fd, const char *id)
 {
-    (void)fd; (void)id;
-    fprintf(stderr, "client: status is not implemented yet\n");
-    return EXIT_USAGE;
+    char line[PROTO_LINE];
+    int rc;
+
+    if ((rc = ask(fd, MSG_STATUS, id, line)) != 0)
+        return rc;
+    rc = print_line(line);
+    if (rc == EXIT_OK && ends_with(line, ANS_UNKNOWN))
+        rc = EXIT_UNKNOWN;
+    return rc;
 }
 
 /* CANCEL <id>  ->  "<id> CANCELLED" (0), "<id> ALREADY FINISHED" (1),
- *                  "<id> UNKNOWN" (2). TODO(protocol owner). */
+ *                  "<id> UNKNOWN" (2). All three lines go to stdout. */
 static int do_cancel(int fd, const char *id)
 {
-    (void)fd; (void)id;
-    fprintf(stderr, "client: cancel is not implemented yet\n");
-    return EXIT_USAGE;
+    char line[PROTO_LINE];
+    int rc;
+
+    if ((rc = ask(fd, MSG_CANCEL, id, line)) != 0)
+        return rc;
+    if (ends_with(line, ST_CANCELLED))
+        rc = EXIT_OK;
+    else if (ends_with(line, ANS_ALREADY_FINISHED))
+        rc = EXIT_FINISHED;
+    else if (ends_with(line, ANS_UNKNOWN))
+        rc = EXIT_UNKNOWN;
+    else {
+        fprintf(stderr, "client: unexpected answer: %s\n", line);
+        return EXIT_USAGE;
+    }
+    return print_line(line) == EXIT_OK ? rc : EXIT_USAGE;
 }
 
 /* FETCH <id>  ->  "OUT <n>" then exactly n bytes: write them to stdout as they
