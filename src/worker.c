@@ -7,7 +7,7 @@
  * (docs/PROTOCOL.md §5).
  *
  * Skeleton status: arguments, connect, HELLO and the start line are done.
- * The loop below only prints what the server sends. TODO, in this order:
+ * The loop validates RUN requests. Job execution and reporting are still TODO:
  *
  *   1. run_job(): the ONLY place that calls fork (docs/STANDARDS.md §2).
  *        pipe(p); pid = fork();
@@ -61,6 +61,35 @@ struct slot {
 
 static struct slot slots[K_MAX];
 
+struct run_request {
+    const char *id;
+    long timeout;
+    const char *command;
+};
+
+/* Split the two fields in place so the shell command keeps its spacing. */
+static int parse_run(char *fields, struct run_request *request)
+{
+    char *timeout = strchr(fields, ' ');
+    if (timeout == NULL || timeout == fields || timeout - fields >= ID_MAX)
+        return -1;
+    *timeout++ = '\0';
+    if (strpbrk(fields, "\t\r\v\f") != NULL)
+        return -1;
+
+    char *command = strchr(timeout, ' ');
+    if (command == NULL || command == timeout || command[1] == '\0')
+        return -1;
+    *command++ = '\0';
+    if (strspn(timeout, "0123456789") != strlen(timeout) ||
+        parse_long(timeout, 1, TIMEOUT_MAX, &request->timeout) != 0)
+        return -1;
+
+    request->id = fields;
+    request->command = command;
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     long port, k = 1;
@@ -95,8 +124,23 @@ int main(int argc, char *argv[])
     memset(slots, 0, sizeof slots);
 
     /* TODO(worker owner): replace with the poll() loop described above. */
-    while (recv_line(fd, line, sizeof line) == 1)
-        printf("worker: got \"%s\" (not handled yet)\n", line);
+    while (recv_line(fd, line, sizeof line) == 1) {
+        static const char run_prefix[] = MSG_RUN " ";
+        struct run_request request;
+
+        if (strncmp(line, run_prefix, sizeof run_prefix - 1) != 0) {
+            printf("worker: got \"%s\" (not handled yet)\n", line);
+            continue;
+        }
+        if (parse_run(line + sizeof run_prefix - 1, &request) != 0) {
+            fprintf(stderr, "worker: malformed RUN\n");
+            close(fd);
+            return 1;
+        }
+        /* The next step hands this request to run_job(). */
+        printf("worker: received RUN %s (timeout %ld s)\n",
+               request.id, request.timeout);
+    }
 
     printf("worker: server closed the connection\n");
     close(fd);
