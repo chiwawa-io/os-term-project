@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/check.sh - rows 1-13 of the assignment (Details 1 §5.4, Details 2 §4),
 # unattended, on one machine over 127.0.0.1, with the commands as written.
-# Owner: Operations and report.
+# Owner: Testing and load.
 #
 #   ./tests/check.sh          all rows
 #   ./tests/check.sh 2 9      only rows 2 and 9 (row 1 always runs: it starts
@@ -9,8 +9,8 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Skeleton status: the framework and rows 1, 2 and 9 are written as examples.
-# TODO(operations owner): rows 3-8 and 10-13, following the same pattern.
+# Status: the shared helpers and rows 1, 2 and 9 are written.
+# TODO(testing owner): rows 3-8 and 10-13.
 
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -18,6 +18,7 @@ cd "$(dirname "$0")/.." || exit 1
 PORT=5000
 C="./client 127.0.0.1 $PORT"
 LOGS=tests/logs
+CLIENT_LIMIT=5
 mkdir -p "$LOGS"
 
 PASS=0 FAIL=0 TODO=0
@@ -27,10 +28,12 @@ pass() { echo "  PASS  row $1: $2"; PASS=$((PASS + 1)); }
 fail() { echo "  FAIL  row $1: $2"; FAIL=$((FAIL + 1)); }
 todo() { echo "  TODO  row $1: $2"; TODO=$((TODO + 1)); }
 
-# run a client command; sets OUT (first line of stdout), ERR (stderr), RC
+# run a client command; sets OUT (first line of stdout), ERR (stderr), RC.
+# The time limit is there because a server that never answers must fail its row,
+# not hang the whole unattended run (timeout then exits with 124).
 run() {
     local o
-    o=$("$@" 2>"$LOGS/stderr")
+    o=$(timeout "$CLIENT_LIMIT" "$@" 2>"$LOGS/stderr")
     RC=$?
     OUT=$(printf '%s\n' "$o" | head -n 1)
     ERR=$(cat "$LOGS/stderr")
@@ -44,6 +47,42 @@ expect() {
         fail "$1" "$2: got '$OUT' exit $RC, want '$3' exit $4"
     fi
 }
+
+now_ms() { date +%s%3N; }
+
+submit_job() {
+    local row=$1 cmd=$2 limit=$3
+    run $C submit "$cmd" "$limit"
+    ID=$OUT
+    [[ $RC -eq 0 && "$ID" =~ ^T[0-9]+-[0-9]+$ ]] && return 0
+    fail "$row" "submit '$cmd' gave no id: got '$OUT' exit $RC"
+    return 1
+}
+
+wait_status() {
+    local id=$1 state=$2 seconds=$3
+    local end=$(($(now_ms) + seconds * 1000))
+    while true; do
+        run $C status "$id"
+        [[ "$OUT" == "$id $state" ]] && return 0
+        [[ $(now_ms) -ge $end ]] && return 1
+        sleep 0.2
+    done
+}
+
+# -x -f: the whole command line must match, so that this script and the job's
+# own "sh -c ..." are not counted.
+expect_no_process() {
+    local row=$1 cmdline=$2 n
+    n=$(pgrep -xfc -- "$cmdline")
+    if [[ "$n" == 0 ]]; then
+        pass "$row" "no '$cmdline' left running"
+    else
+        fail "$row" "'$cmdline' still running: $n"
+    fi
+}
+
+count_fds() { ls "/proc/$1/fd" | wc -l; }
 
 start_server() {
     ./server $PORT >>"$LOGS/server.log" 2>&1 &
@@ -95,11 +134,9 @@ row1() {
 
 # ---- row 2: echo hello -> DONE 0 -> hello -------------------------------
 row2() {
-    run $C submit "echo hello" 10; local id=$OUT
-    if [[ $RC -ne 0 || -z "$id" ]]; then fail 2 "submit gave no id (exit $RC)"; return; fi
-    sleep 2
-    run $C status "$id"; expect 2 "status" "$id DONE 0" 0
-    run $C fetch "$id";  expect 2 "fetch" "hello" 0
+    submit_job 2 "echo hello" 10 || return
+    wait_status "$ID" "DONE 0" 2; expect 2 "status" "$ID DONE 0" 0
+    run $C fetch "$ID";           expect 2 "fetch" "hello" 0
 }
 
 row3()  { todo 3  "exit 3 -> DONE 3; ls /nonexistent -> DONE 2, output has 'No such file'"; }
