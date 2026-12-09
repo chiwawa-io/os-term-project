@@ -7,11 +7,13 @@ Inha University in Tashkent, Fall 2026.
 
 | Component | Owner |
 |---|---|
-| Protocol and client | TODO |
+| Protocol and client | Ilya |
 | Scheduler and policy | TODO |
-| Worker and limits | TODO |
+| Worker and limits | Sunnat |
 | Durability and recovery | TODO |
-| Operations and report (includes testing and load) | TODO |
+| Operations and report (includes testing and load) | Ilya |
+
+Who does what, step by step: [docs/TASKS.md](docs/TASKS.md).
 
 Job ids are `T<team>-<n>`; the team number is `TEAM_NUMBER` in `src/common.h`.
 
@@ -52,6 +54,7 @@ src/net.h        given by the course (Homework 2), unchanged
 tests/check.sh   rows 1–13 of the assignment, unattended
 docs/PROTOCOL.md the wire format
 docs/STANDARDS.md how we work: ownership, rules, style, git
+docs/TASKS.md    tasks and checklists per member
 ```
 
 The server keeps `jobs.log` and `out/` in the directory it is started from;
