@@ -1,0 +1,18 @@
+# the three executables (exact names, in the root)
+/server
+/worker
+/client
+*.o
+
+# the server's state (Details 2 §8: never in the repository)
+jobs.log
+out/
+
+# test runs
+tests/logs/
+
+# editors
+.vscode/
+.idea/
+*.swp
+*~
