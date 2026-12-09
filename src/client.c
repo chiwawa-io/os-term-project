@@ -8,8 +8,7 @@
  * What to print and which exit code: docs/PROTOCOL.md §4. The test script
  * compares the FIRST line of stdout and the exit code, so stdout gets the
  * contract line only; every diagnostic goes to stderr.
- *
- * Skeleton status: arguments and connect are done; the four verbs are TODO. */
+ */
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -140,17 +139,51 @@ static int do_cancel(int fd, const char *id)
     return print_line(line) == EXIT_OK ? rc : EXIT_USAGE;
 }
 
-/* FETCH <id>  ->  "OUT <n>" then exactly n bytes: write them to stdout as they
- *                 are, add nothing (no '\n'), exit 0.
+/* FETCH <id>  ->  "OUT <n>" then exactly n bytes: written to stdout as they
+ *                 are, nothing added (no '\n'), exit 0.
  *                 "<id> NOT FINISHED": that line to STDERR, exit 1.
  *                 "<id> UNKNOWN": that line to stdout, exit 2.
- * TODO(protocol owner): read the n bytes in chunks with read_exact() and
- * write_all(STDOUT_FILENO, ...); n may be up to OUTPUT_MAX. */
+ * The output may contain any byte, '\n' and '\0' included, so its end cannot
+ * be a delimiter: the length in the OUT line is the only way to know where
+ * the answer stops. It is read in chunks, so n up to OUTPUT_MAX needs no
+ * big buffer, and written with write_all(), never printf ('\0' would stop it). */
 static int do_fetch(int fd, const char *id)
 {
-    (void)fd; (void)id;
-    fprintf(stderr, "client: fetch is not implemented yet\n");
-    return EXIT_USAGE;
+    char line[PROTO_LINE];
+    char buf[64 * 1024];
+    size_t out_len = strlen(MSG_OUT);
+    long n;
+    int rc;
+
+    if ((rc = ask(fd, MSG_FETCH, id, line)) != 0)
+        return rc;
+
+    if (ends_with(line, ANS_NOT_FINISHED)) {
+        fprintf(stderr, "%s\n", line);
+        return EXIT_FINISHED;
+    }
+    if (ends_with(line, ANS_UNKNOWN))
+        return print_line(line) == EXIT_OK ? EXIT_UNKNOWN : EXIT_USAGE;
+    if (strncmp(line, MSG_OUT " ", out_len + 1) != 0 ||
+        parse_long(line + out_len + 1, 0, OUTPUT_MAX, &n) != 0) {
+        fprintf(stderr, "client: unexpected answer: %s\n", line);
+        return EXIT_USAGE;
+    }
+
+    while (n > 0) {
+        size_t chunk = n < (long)sizeof buf ? (size_t)n : sizeof buf;
+
+        if (read_exact(fd, buf, chunk) != 0) {
+            fprintf(stderr, "client: connection lost\n");
+            return EXIT_USAGE;
+        }
+        if (write_all(STDOUT_FILENO, buf, chunk) != 0) {
+            perror("client: stdout");
+            return EXIT_USAGE;
+        }
+        n -= (long)chunk;
+    }
+    return EXIT_OK;
 }
 
 int main(int argc, char *argv[])
