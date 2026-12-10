@@ -9,10 +9,12 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1, 2 and 9 are written.
-# TODO(testing owner): rows 3-8 and 10-13.
+# Status: the shared helpers and rows 1-5 and 9 are written.
+# TODO(testing owner): rows 6-8 and 10-13.
 
 set -u
+# jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
+export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 1
 
 PORT=5000
@@ -48,7 +50,8 @@ expect() {
     fi
 }
 
-now_ms() { date +%s%3N; }
+# not date +%s%3N: on Ubuntu 26.04 it is wrong when the milliseconds are under 100
+now_ms() { echo $((${EPOCHREALTIME/[.,]/} / 1000)); }
 
 submit_job() {
     local row=$1 cmd=$2 limit=$3
@@ -72,14 +75,21 @@ wait_status() {
 
 # -x -f: the whole command line must match, so that this script and the job's
 # own "sh -c ..." are not counted.
-expect_no_process() {
-    local row=$1 cmdline=$2 n
-    n=$(pgrep -xfc -- "$cmdline")
-    if [[ "$n" == 0 ]]; then
-        pass "$row" "no '$cmdline' left running"
-    else
-        fail "$row" "'$cmdline' still running: $n"
-    fi
+# It retries for 2 s because the server answers CANCELLED before the worker has
+# killed the job (docs/PROTOCOL.md §4).
+expect_processes() {
+    local row=$1 cmdline=$2 want=$3 n _
+    for _ in {1..10}; do
+        n=$(pgrep -xfc -- "$cmdline")
+        if [[ "$n" == "$want" ]]; then
+            pass "$row" "'$cmdline' running: $n"
+            return
+        fi
+        sleep 0.2
+    done
+    fail "$row" "'$cmdline' running: $n, want $want"
+    # a survivor would hold the worker's only slot and fail the next rows too
+    [[ "$want" == 0 ]] && pkill -KILL -xf -- "$cmdline"
 }
 
 count_fds() { ls "/proc/$1/fd" | wc -l; }
@@ -139,9 +149,45 @@ row2() {
     run $C fetch "$ID";           expect 2 "fetch" "hello" 0
 }
 
-row3()  { todo 3  "exit 3 -> DONE 3; ls /nonexistent -> DONE 2, output has 'No such file'"; }
-row4()  { todo 4  "sleep 100, timeout 2 -> KILLED TIMEOUT; pgrep -xf 'sleep 100' finds nothing"; }
-row5()  { todo 5  "sleep 30: RUNNING; cancel -> CANCELLED; status CANCELLED; nothing running"; }
+# ---- row 3: exit codes and stderr ---------------------------------------
+row3() {
+    submit_job 3 "exit 3" 10 || return
+    wait_status "$ID" "DONE 3" 2; expect 3 "exit 3" "$ID DONE 3" 0
+
+    submit_job 3 "ls /nonexistent" 10 || return
+    wait_status "$ID" "DONE 2" 2; expect 3 "ls /nonexistent" "$ID DONE 2" 0
+    run $C fetch "$ID"
+    if [[ $RC -eq 0 && "$OUT" == *"No such file"* ]]; then
+        pass 3 "fetch has the error text"
+    else
+        fail 3 "fetch: got '$OUT' exit $RC, want 'No such file' exit 0"
+    fi
+}
+
+# ---- row 4: timeout -> KILLED TIMEOUT, nothing left running -------------
+row4() {
+    submit_job 4 "sleep 100" 2 || return
+    sleep 1
+    run $C status "$ID"; expect 4 "status before the timeout" "$ID RUNNING" 0
+    expect_processes 4 "sleep 100" 1
+    wait_status "$ID" "KILLED TIMEOUT" 3
+    expect 4 "status after the timeout" "$ID KILLED TIMEOUT" 0
+    expect_processes 4 "sleep 100" 0
+}
+
+# ---- row 5: cancel a running job ----------------------------------------
+row5() {
+    submit_job 5 "sleep 30" 60 || return
+    sleep 1
+    run $C status "$ID"; expect 5 "status before the cancel" "$ID RUNNING" 0
+    expect_processes 5 "sleep 30" 1
+    run $C cancel "$ID"; expect 5 "cancel" "$ID CANCELLED" 0
+    expect_processes 5 "sleep 30" 0
+    # the worker's late REPORT must not change the state back
+    sleep 0.5
+    run $C status "$ID"; expect 5 "status after the cancel" "$ID CANCELLED" 0
+}
+
 row6()  { todo 6  "K=1, three 'sleep 3': pgrep -xfc 'sleep 3' never > 1; all DONE 0 within 12 s"; }
 row7()  { todo 7  "8 clients at once submit 'sleep 2' 10: 8 ids within 2 s, all DONE 0 within 25 s"; }
 row8()  { todo 8  "nc 127.0.0.1 5000 stays silent; submit 'echo x' 10 still gets an id within 2 s"; }
