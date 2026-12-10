@@ -25,17 +25,45 @@ static void usage(void)
             "       client <host> <port> status|cancel|fetch <id>\n");
 }
 
+static int lost(void)
+{
+    fprintf(stderr, "client: connection lost\n");
+    return EXIT_USAGE;
+}
+
+/* Read the server's one answer line into line[].
+ * 0: line holds a real answer. -1: the connection broke before a whole
+ * line came, or the server said ERR; the message is already on stderr and
+ * the caller exits with EXIT_USAGE. A clean EOF counts as lost too: the
+ * server owes us an answer, so closing without one is a failure. */
+static int recv_answer(int fd, char *line, size_t size)
+{
+    size_t n = strlen(MSG_ERR);
+
+    if (recv_line(fd, line, size) != 1) {
+        lost();
+        return -1;
+    }
+    if (strncmp(line, MSG_ERR, n) == 0 && (line[n] == ' ' || line[n] == '\0')) {
+        fprintf(stderr, "client: %s\n", line[n] == ' ' ? line + n + 1 : "error");
+        return -1;
+    }
+    return 0;
+}
+
 /* SUBMIT <timeout> <prio> <cmd>  ->  "<id>" or "ERR <text>".
- * TODO(protocol owner):
- *   send_line(fd, MSG_SUBMIT " %ld %ld %s", timeout, prio, cmd)
- *   recv_line: != 1 -> "client: connection lost" on stderr, EXIT_USAGE
- *   "ERR ..."       -> "client: ..." on stderr, EXIT_USAGE
- *   otherwise       -> print the id, EXIT_OK */
+ * The id is printed only after it came back whole: a client killed mid-way
+ * prints nothing, so it never shows an id the server did not give. */
 static int do_submit(int fd, const char *cmd, long timeout, long prio)
 {
-    (void)fd; (void)cmd; (void)timeout; (void)prio;
-    fprintf(stderr, "client: submit is not implemented yet\n");
-    return EXIT_USAGE;
+    char line[PROTO_LINE];
+
+    if (send_line(fd, MSG_SUBMIT " %ld %ld %s", timeout, prio, cmd) != 0)
+        return lost();
+    if (recv_answer(fd, line, sizeof line) != 0)
+        return EXIT_USAGE;
+    printf("%s\n", line);
+    return EXIT_OK;
 }
 
 /* STATUS <id>  ->  "<id> <STATE>" (exit 0) or "<id> UNKNOWN" (exit 2).
