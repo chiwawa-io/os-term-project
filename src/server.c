@@ -19,8 +19,11 @@
  *   STATE <id> <QUEUED | RUNNING | DONE <code> | KILLED TIMEOUT |
  *              KILLED SIGNAL <n> | CANCELLED>
  *
- * TODO next steps: workers (HELLO/RUN/KILL/REPORT), dispatch with
- * next_job() from policy.c, output files written on REPORT.
+ * Workers: a worker connects and says HELLO <K>; its connection thread then
+ * reads its REPORTs. Whenever something can change who runs what (a
+ * submit, a report, a new worker, a lost worker), dispatch() fills every
+ * free slot with the job next_job() (policy.c) picks: journal RUNNING
+ * first, then send RUN.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -39,6 +42,7 @@
 #include "common.h"
 #include "proto.h"
 #include "journal.h"
+#include "policy.h"
 #include "net.h"        /* course file, no include guard: include it only here */
 
 /* ------------------------------------------------------------------------ */
@@ -63,6 +67,17 @@ static long njobs, cap;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int jfd = -1;        /* jobs.log, open for appending                   */
 static volatile sig_atomic_t stop;
+
+/* The connected workers, also under `lock`. A slot is reused only after
+ * worker_gone() has put every job it ran back in the queue. */
+struct worker {
+    int alive;
+    int fd;
+    int k;                  /* jobs it runs at once (HELLO <K>)             */
+    int busy;               /* RUN sent, REPORT not yet received            */
+    pthread_mutex_t send;   /* one writer at a time on its socket           */
+};
+static struct worker workers[MAX_WORKERS];
 
 static int is_final(enum state s)
 {
@@ -234,6 +249,85 @@ static long add_job(long timeout, long prio, const char *cmd)
 }
 
 /* ------------------------------------------------------------------------ */
+/* Dispatch: free slots get jobs                                             */
+/* ------------------------------------------------------------------------ */
+
+/* Send one line to worker w; -1 if it is gone. Call with `lock` held. The
+ * lines are short, so holding the table while sending is fine; a dead
+ * worker fails at once (EPIPE) and its reader thread cleans up. */
+static int send_to_worker(int w, const char *line)
+{
+    int r;
+
+    if (!workers[w].alive)
+        return -1;
+    pthread_mutex_lock(&workers[w].send);
+    r = send_line(workers[w].fd, "%s", line);
+    pthread_mutex_unlock(&workers[w].send);
+    return r;
+}
+
+/* The alive worker with the most free slots, or -1 if all are full. */
+static int free_worker(void)
+{
+    int w, best = -1;
+
+    for (w = 0; w < MAX_WORKERS; w++)
+        if (workers[w].alive && workers[w].busy < workers[w].k &&
+            (best < 0 || workers[w].k - workers[w].busy > workers[best].k - workers[best].busy))
+            best = w;
+    return best;
+}
+
+/* Fill every free slot. Call with `lock` held, after any change that can
+ * free a slot or add a job. The choice of job is the policy's (policy.c). */
+static void dispatch(void)
+{
+    char line[PROTO_LINE];
+    struct queued *q;
+    long *index, i;
+    int n, k, w;
+    time_t now;
+
+    q = malloc((size_t)(njobs ? njobs : 1) * sizeof *q);
+    index = malloc((size_t)(njobs ? njobs : 1) * sizeof *index);
+    if (q == NULL || index == NULL) {
+        free(q);
+        free(index);
+        return;
+    }
+    while ((w = free_worker()) >= 0) {
+        now = time(NULL);
+        n = 0;
+        for (i = 0; i < njobs; i++)
+            if (jobs[i].state == QUEUED) {
+                q[n] = (struct queued){ jobs[i].id, jobs[i].prio, jobs[i].timeout,
+                                        i + 1, jobs[i].submitted };
+                index[n++] = i;
+            }
+        k = next_job(q, n, now);
+        if (k < 0)
+            break;                              /* nothing queued */
+        i = index[k];
+        policy_log_dispatch(&q[k], now);
+        if (set_state(i, RUNNING, 0) != 0)      /* journal first ...          */
+            break;
+        jobs[i].worker = w;
+        workers[w].busy++;
+        snprintf(line, sizeof line, MSG_RUN " %s %ld %s", jobs[i].id,
+                 jobs[i].timeout, jobs[i].cmd);
+        if (send_to_worker(w, line) != 0)       /* ... then tell the worker   */
+            printf("server: RUN %s to worker %d failed; it will be requeued\n",
+                   jobs[i].id, w);
+        else
+            printf("server: %s sent to worker %d (%d/%d busy)\n", jobs[i].id, w,
+                   workers[w].busy, workers[w].k);
+    }
+    free(q);
+    free(index);
+}
+
+/* ------------------------------------------------------------------------ */
 /* Start-up: replay the journal                                              */
 /* ------------------------------------------------------------------------ */
 
@@ -315,8 +409,10 @@ static void serve_client(int fd, const char *line)
         }
         pthread_mutex_lock(&lock);
         i = add_job(timeout, prio, cmd);
-        if (i >= 0)
+        if (i >= 0) {
             snprintf(answer, sizeof answer, "%s", jobs[i].id);
+            dispatch();                         /* a free slot may take it now */
+        }
         pthread_mutex_unlock(&lock);
         /* the SUBMIT line is on the disk: only now the client gets the id */
         if (i < 0)
@@ -347,11 +443,17 @@ static void serve_client(int fd, const char *line)
         } else if (is_final(jobs[i].state)) {
             snprintf(answer, sizeof answer, "%s " ANS_ALREADY_FINISHED, id);
         } else {
-            /* QUEUED: it simply leaves the queue. RUNNING: the worker must
-             * also kill it: TODO send KILL <id> to jobs[i].worker. */
-            if (set_state(i, CANCELLED, 0) == 0)
+            /* QUEUED: it simply leaves the queue. RUNNING: journal CANCELLED
+             * first, then tell its worker to kill the process group. The
+             * worker's later REPORT only frees the slot. */
+            int w = jobs[i].state == RUNNING ? jobs[i].worker : -1;
+            if (set_state(i, CANCELLED, 0) == 0) {
                 snprintf(answer, sizeof answer, "%s " ST_CANCELLED, id);
-            else
+                char kill_line[64];
+                snprintf(kill_line, sizeof kill_line, MSG_KILL " %s", id);
+                if (w >= 0 && send_to_worker(w, kill_line) == 0)
+                    printf("server: KILL %s sent to worker %d\n", id, w);
+            } else
                 snprintf(answer, sizeof answer, MSG_ERR " the cancel could not be saved");
         }
         pthread_mutex_unlock(&lock);
@@ -383,10 +485,121 @@ static void serve_client(int fd, const char *line)
 /* Workers (next step)                                                       */
 /* ------------------------------------------------------------------------ */
 
+/* Save a finished job's output to out/<id>: a temporary file, fsync, then
+ * rename, so out/<id> is either absent or complete. Called without the
+ * lock, BEFORE the final state is journalled (Details 2 §2). */
+static int save_output(const char *id, const char *buf, size_t n)
+{
+    char tmp[64], path[64];
+    int f;
+
+    snprintf(path, sizeof path, "%s/%s", OUTPUT_DIR, id);
+    snprintf(tmp, sizeof tmp, "%s/.%s.tmp", OUTPUT_DIR, id);
+    f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (f < 0)
+        return -1;
+    if (write_all(f, buf, n) != 0 || fsync(f) != 0) {
+        close(f);
+        unlink(tmp);
+        return -1;
+    }
+    close(f);
+    return rename(tmp, path);
+}
+
+/* REPORT <id> <n> <STATE> has arrived with its n bytes of output. */
+static void handle_report(int w, const char *id, enum state st, int code,
+                          const char *out, size_t n)
+{
+    long i;
+    int mine;
+
+    pthread_mutex_lock(&lock);
+    if (workers[w].busy > 0)
+        workers[w].busy--;                      /* one REPORT per RUN */
+    i = find_job(id);
+    mine = i >= 0 && jobs[i].state == RUNNING && jobs[i].worker == w;
+    pthread_mutex_unlock(&lock);
+
+    /* A job cancelled meanwhile keeps CANCELLED: its report only freed the
+     * slot. Otherwise: output on the disk first, then the final state. */
+    if (mine && save_output(id, out, n) != 0)
+        perror("server: save output");
+
+    pthread_mutex_lock(&lock);
+    if (mine && jobs[i].state == RUNNING && jobs[i].worker == w)
+        set_state(i, st, code);
+    else
+        printf("server: report for %s ignored (not running on worker %d)\n", id, w);
+    dispatch();                                 /* the freed slot takes the next job */
+    pthread_mutex_unlock(&lock);
+}
+
+/* The worker's connection is gone (EOF, error, nonsense). Every job it was
+ * running goes back to the queue, journalled, and runs again elsewhere. */
+static void worker_gone(int w)
+{
+    long i;
+
+    pthread_mutex_lock(&lock);
+    workers[w].alive = 0;
+    workers[w].fd = -1;
+    for (i = 0; i < njobs; i++)
+        if (jobs[i].state == RUNNING && jobs[i].worker == w)
+            set_state(i, QUEUED, 0);
+    printf("server: worker %d gone\n", w);
+    dispatch();
+    pthread_mutex_unlock(&lock);
+}
+
+/* A worker connection: HELLO <K>, then REPORTs until it closes. */
 static void serve_worker(int fd, const char *hello)
 {
-    (void)fd;
-    printf("server: worker said \"%s\": workers are not handled yet\n", hello);
+    char line[PROTO_LINE], id[ID_MAX];
+    long k;
+    size_t n;
+    int w, off, code;
+    enum state st;
+
+    if (parse_long(hello + strlen(MSG_HELLO) + 1, 1, K_MAX, &k) != 0) {
+        printf("server: bad hello \"%s\"\n", hello);
+        return;
+    }
+    pthread_mutex_lock(&lock);
+    for (w = 0; w < MAX_WORKERS && workers[w].alive; w++)
+        ;
+    if (w == MAX_WORKERS) {
+        pthread_mutex_unlock(&lock);
+        printf("server: too many workers, refusing one\n");
+        return;
+    }
+    workers[w].alive = 1;
+    workers[w].fd = fd;
+    workers[w].k = (int)k;
+    workers[w].busy = 0;
+    printf("server: worker %d connected, K=%ld\n", w, k);
+    dispatch();
+    pthread_mutex_unlock(&lock);
+
+    while (recv_line(fd, line, sizeof line) == 1) {
+        char *out;
+
+        off = 0;
+        if (sscanf(line, MSG_REPORT " %31s %zu %n", id, &n, &off) != 2 || off == 0 ||
+            n > OUTPUT_MAX || parse_state(line + off, &st, &code) != 0 ||
+            st == QUEUED || st == RUNNING) {
+            printf("server: worker %d sent \"%s\": closing it\n", w, line);
+            break;
+        }
+        out = malloc(n ? n : 1);
+        if (out == NULL || read_exact(fd, out, n) != 0) {
+            free(out);
+            break;
+        }
+        handle_report(w, id, st, code, out, n);
+        free(out);
+    }
+    worker_gone(w);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -428,6 +641,11 @@ int main(int argc, char *argv[])
     if (argc != 2 || parse_long(argv[1], 1, 65535, &port) != 0) {
         fprintf(stderr, "usage: server <port>\n");
         return 1;
+    }
+
+    for (int w = 0; w < MAX_WORKERS; w++) {
+        workers[w].fd = -1;
+        pthread_mutex_init(&workers[w].send, NULL);
     }
 
     /* 1. the table comes back from the journal, before anyone can connect */

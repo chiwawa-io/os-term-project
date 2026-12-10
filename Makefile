@@ -11,8 +11,8 @@ HEADERS = src/common.h src/proto.h
 
 all: server worker client
 
-server: src/server.c $(COMMON) $(HEADERS) src/journal.h src/net.h
-	$(CC) $(CFLAGS) -o $@ src/server.c $(COMMON) $(LDLIBS)
+server: src/server.c src/policy.c $(COMMON) $(HEADERS) src/journal.h src/net.h src/policy.h
+	$(CC) $(CFLAGS) -o $@ src/server.c src/policy.c $(COMMON) $(LDLIBS)
 
 worker: src/worker.c $(COMMON) $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ src/worker.c $(COMMON) $(LDLIBS)
