@@ -51,6 +51,14 @@ static int recv_answer(int fd, char *line, size_t size)
     return 0;
 }
 
+/* 1 if line is "<id> <word>", i.e. ends in " <word>". */
+static int ends_with(const char *line, const char *word)
+{
+    size_t n = strlen(line), w = strlen(word);
+
+    return n > w && line[n - w - 1] == ' ' && strcmp(line + n - w, word) == 0;
+}
+
 /* SUBMIT <timeout> <prio> <cmd>  ->  "<id>" or "ERR <text>".
  * The id is printed only after it came back whole: a client killed mid-way
  * prints nothing, so it never shows an id the server did not give. */
@@ -67,13 +75,18 @@ static int do_submit(int fd, const char *cmd, long timeout, long prio)
 }
 
 /* STATUS <id>  ->  "<id> <STATE>" (exit 0) or "<id> UNKNOWN" (exit 2).
- * TODO(protocol owner): print the answer line as it is; the exit code
- * comes from its ending (ANS_UNKNOWN). */
+ * The server sends the exact line to print (PROTOCOL.md §4), so it is
+ * printed as it is and only its ending picks the exit code. */
 static int do_status(int fd, const char *id)
 {
-    (void)fd; (void)id;
-    fprintf(stderr, "client: status is not implemented yet\n");
-    return EXIT_USAGE;
+    char line[PROTO_LINE];
+
+    if (send_line(fd, MSG_STATUS " %s", id) != 0)
+        return lost();
+    if (recv_answer(fd, line, sizeof line) != 0)
+        return EXIT_USAGE;
+    printf("%s\n", line);
+    return ends_with(line, ANS_UNKNOWN) ? EXIT_UNKNOWN : EXIT_OK;
 }
 
 /* CANCEL <id>  ->  "<id> CANCELLED" (0), "<id> ALREADY FINISHED" (1),
