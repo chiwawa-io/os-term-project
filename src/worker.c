@@ -6,8 +6,8 @@
  * KILL cancels one, and every job ends with exactly one REPORT
  * (docs/PROTOCOL.md §5).
  *
- * Skeleton status: arguments, connect, HELLO and the start line are done.
- * The loop validates RUN requests. Job execution and reporting are still TODO:
+ * RUN requests are executed serially and reported with captured output.
+ * The slot and poll design for concurrent jobs, deadlines and cancellation:
  *
  *   1. run_job(): the ONLY place that calls fork (docs/STANDARDS.md §2).
  *        pipe(p); pid = fork();
@@ -33,10 +33,12 @@
  *      report it (ignore send errors), exit within 2 s.
  *   7. EOF from the server: kill and reap every job, exit.
  */
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "common.h"
@@ -90,6 +92,114 @@ static int parse_run(char *fields, struct run_request *request)
     return 0;
 }
 
+/* Start the job in its own process group so its descendants can be signalled. */
+static pid_t run_job(const char *command, int *out_fd)
+{
+    int output[2];
+    if (pipe(output) < 0) {
+        perror("worker: pipe");
+        return -1;
+    }
+    if (set_cloexec(output[0]) < 0) {
+        perror("worker: set_cloexec");
+        close(output[0]);
+        close(output[1]);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("worker: fork");
+        close(output[0]);
+        close(output[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(output[0]);
+        if (setpgid(0, 0) < 0 || signal(SIGPIPE, SIG_DFL) == SIG_ERR ||
+            dup2(output[1], STDOUT_FILENO) < 0 ||
+            dup2(output[1], STDERR_FILENO) < 0)
+            _exit(127);
+        if (output[1] != STDOUT_FILENO && output[1] != STDERR_FILENO)
+            close(output[1]);
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+
+    /* If exec won the race, the child already set its process group. */
+    if (setpgid(pid, pid) < 0 && errno != EACCES && errno != ESRCH)
+        perror("worker: setpgid");
+    close(output[1]);
+    *out_fd = output[0];
+    return pid;
+}
+
+static int report_job(int fd, const char *id, const char *output,
+                      size_t length, int status)
+{
+    int result;
+    if (WIFEXITED(status))
+        result = send_line(fd, MSG_REPORT " %s %zu " ST_DONE " %d",
+                           id, length, WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        result = send_line(fd, MSG_REPORT " %s %zu " ST_KILLED_SIGNAL " %d",
+                           id, length, WTERMSIG(status));
+    else
+        return -1;
+
+    if (result < 0 || write_all(fd, output, length) < 0) {
+        perror("worker: report");
+        return -1;
+    }
+    return 0;
+}
+
+/* This synchronous path will move into the slot-based poll loop. */
+static int run_and_report(int fd, const struct run_request *request)
+{
+    static char output[OUTPUT_MAX];
+    char discard[4096];
+    size_t length = 0;
+    int out_fd;
+    pid_t pid = run_job(request->command, &out_fd);
+    if (pid < 0)
+        return -1;
+
+    ssize_t n;
+    for (;;) {
+        if (length < sizeof output) {
+            n = read(out_fd, output + length, sizeof output - length);
+            if (n > 0)
+                length += (size_t)n;
+        } else {
+            /* A full output buffer must not block the writer. */
+            n = read(out_fd, discard, sizeof discard);
+        }
+        if (n <= 0 && !(n < 0 && errno == EINTR))
+            break;
+    }
+    if (n < 0) {
+        perror("worker: read job output");
+        if (kill(-pid, SIGKILL) < 0 && errno != ESRCH)
+            perror("worker: kill job group");
+    }
+    if (close(out_fd) < 0)
+        perror("worker: close job pipe");
+
+    pid_t waited;
+    int status;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) {
+        perror("worker: waitpid");
+        return -1;
+    }
+    if (n < 0)
+        return -1;
+    return report_job(fd, request->id, output, length, status);
+}
+
 int main(int argc, char *argv[])
 {
     long port, k = 1;
@@ -124,7 +234,8 @@ int main(int argc, char *argv[])
     memset(slots, 0, sizeof slots);
 
     /* TODO(worker owner): replace with the poll() loop described above. */
-    while (recv_line(fd, line, sizeof line) == 1) {
+    int received;
+    while ((received = recv_line(fd, line, sizeof line)) == 1) {
         static const char run_prefix[] = MSG_RUN " ";
         struct run_request request;
 
@@ -137,11 +248,17 @@ int main(int argc, char *argv[])
             close(fd);
             return 1;
         }
-        /* The next step hands this request to run_job(). */
-        printf("worker: received RUN %s (timeout %ld s)\n",
-               request.id, request.timeout);
+        if (run_and_report(fd, &request) < 0) {
+            close(fd);
+            return 1;
+        }
     }
 
+    if (received < 0) {
+        perror("worker: receive");
+        close(fd);
+        return 1;
+    }
     printf("worker: server closed the connection\n");
     close(fd);
     return 0;
