@@ -6,39 +6,20 @@
  * KILL cancels one, and every job ends with exactly one REPORT
  * (docs/PROTOCOL.md §5).
  *
- * RUN requests are executed serially and reported with captured output.
- * The slot and poll design for concurrent jobs, deadlines and cancellation:
- *
- *   1. run_job(): the ONLY place that calls fork (docs/STANDARDS.md §2).
- *        pipe(p); pid = fork();
- *        child:  setpgid(0, 0); dup2(p[1], 1); dup2(p[1], 2);
- *                close(p[0]); close(p[1]);
- *                execl("/bin/sh", "sh", "-c", cmd, (char *)NULL); _exit(127);
- *        parent: setpgid(pid, pid);   (the same call: no race with kill)
- *                close(p[1]); set_cloexec(p[0]); fill the slot.
- *   2. One poll() over: the server socket, the pipe of every running job,
- *      and a self-pipe that the SIGCHLD / SIGTERM handlers write one byte to.
- *      poll's timeout = time to the nearest job deadline (CLOCK_MONOTONIC),
- *      so timeouts work for K > 1 without alarm().
- *   3. Output: read the job's pipe until EOF. Keep the first OUTPUT_MAX bytes,
- *      keep reading and drop the rest, so the job never blocks on a full pipe.
- *   4. Deadline passed: slot->why = WHY_TIMEOUT, THEN kill(-pid, SIGKILL).
- *      KILL <id>:        slot->why = WHY_CANCEL,  THEN kill(-pid, SIGKILL).
- *   5. The job ends when BOTH its pipe gave EOF and waitpid(pid) returned.
- *      State: why == WHY_TIMEOUT -> KILLED TIMEOUT; WHY_CANCEL -> CANCELLED;
- *      WHY_TERM -> KILLED SIGNAL 9; else WIFEXITED -> DONE <code>;
- *      else WIFSIGNALED -> KILLED SIGNAL <n>.
- *      send_line("REPORT <id> <n> <STATE>"), write_all(n bytes), free the slot.
- *   6. SIGTERM: every running job why = WHY_TERM, kill its group, reap it,
- *      report it (ignore send errors), exit within 2 s.
- *   7. EOF from the server: kill and reap every job, exit.
+ * The poll loop watches the server, child output and SIGCHLD wakeups.
+ * Each slot owns its output buffer and a monotonic deadline.
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common.h"
@@ -55,8 +36,6 @@ struct slot {
     int out_fd;                 /* read end of its pipe, -1 after EOF      */
     long long deadline_ms;      /* CLOCK_MONOTONIC                         */
     enum kill_reason why;
-    int reaped;                 /* waitpid done                            */
-    int wstatus;
     char *out;                  /* first OUTPUT_MAX bytes of its output    */
     size_t out_len;
 };
@@ -134,11 +113,49 @@ static pid_t run_job(const char *command, int *out_fd)
     return pid;
 }
 
-static int report_job(int fd, const char *id, const char *output,
-                      size_t length, int status)
+static int child_events[2];
+
+static void child_changed(int signo)
 {
+    int saved = errno;
+    char byte = 0;
+    (void)signo;
+    /* A full pipe already contains a wakeup. */
+    (void)write(child_events[1], &byte, 1);
+    errno = saved;
+}
+
+static long long monotonic_ms(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return -1;
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int nonblocking(int fd)
+{
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void stop_job(struct slot *slot, enum kill_reason why)
+{
+    slot->why = why;
+    if (kill(-slot->pid, SIGKILL) < 0 && errno != ESRCH)
+        perror("worker: kill job group");
+}
+
+static int report_job(int fd, const struct slot *slot, int status)
+{
+    const char *id = slot->id;
+    size_t length = slot->out_len;
     int result;
-    if (WIFEXITED(status))
+    if (slot->why == WHY_TIMEOUT)
+        result = send_line(fd, MSG_REPORT " %s %zu " ST_KILLED_TIMEOUT, id, length);
+    else if (slot->why == WHY_CANCEL)
+        result = send_line(fd, MSG_REPORT " %s %zu " ST_CANCELLED, id, length);
+    else if (WIFEXITED(status))
         result = send_line(fd, MSG_REPORT " %s %zu " ST_DONE " %d",
                            id, length, WEXITSTATUS(status));
     else if (WIFSIGNALED(status))
@@ -147,64 +164,190 @@ static int report_job(int fd, const char *id, const char *output,
     else
         return -1;
 
-    if (result < 0 || write_all(fd, output, length) < 0) {
-        perror("worker: report");
-        return -1;
+    return result < 0 ? -1 : write_all(fd, slot->out, length);
+}
+
+static int drain_job(struct slot *slot)
+{
+    char chunk[4096];
+    ssize_t n = read(slot->out_fd, chunk, sizeof chunk);
+    if (n < 0)
+        return errno == EINTR ? 0 : -1;
+    if (n == 0) {
+        close(slot->out_fd);
+        slot->out_fd = -1;
+        return 0;
     }
+    size_t remaining = OUTPUT_MAX - slot->out_len;
+    size_t keep = (size_t)n < remaining ? (size_t)n : remaining;
+    memcpy(slot->out + slot->out_len, chunk, keep);
+    slot->out_len += keep;
     return 0;
 }
 
-/* This synchronous path will move into the slot-based poll loop. */
-static int run_and_report(int fd, const struct run_request *request)
+static int handle_command(char *line, int limit)
 {
-    static char output[OUTPUT_MAX];
-    char discard[4096];
-    size_t length = 0;
-    int out_fd;
-    pid_t pid = run_job(request->command, &out_fd);
-    if (pid < 0)
-        return -1;
-
-    ssize_t n;
-    for (;;) {
-        if (length < sizeof output) {
-            n = read(out_fd, output + length, sizeof output - length);
-            if (n > 0)
-                length += (size_t)n;
-        } else {
-            /* A full output buffer must not block the writer. */
-            n = read(out_fd, discard, sizeof discard);
+    static const char run_prefix[] = MSG_RUN " ";
+    static const char kill_prefix[] = MSG_KILL " ";
+    if (strncmp(line, kill_prefix, sizeof kill_prefix - 1) == 0) {
+        const char *id = line + sizeof kill_prefix - 1;
+        if (!*id || strlen(id) >= ID_MAX || strpbrk(id, " \t\r\v\f"))
+            return -1;
+        for (int i = 0; i < limit; ++i) {
+            if (slots[i].used && strcmp(slots[i].id, id) == 0) {
+                if (slots[i].why == WHY_NONE)
+                    stop_job(&slots[i], WHY_CANCEL);
+                break;
+            }
         }
-        if (n <= 0 && !(n < 0 && errno == EINTR))
-            break;
+        return 0;
     }
-    if (n < 0) {
-        perror("worker: read job output");
-        if (kill(-pid, SIGKILL) < 0 && errno != ESRCH)
-            perror("worker: kill job group");
-    }
-    if (close(out_fd) < 0)
-        perror("worker: close job pipe");
 
-    pid_t waited;
-    int status;
-    do {
-        waited = waitpid(pid, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    if (waited < 0) {
-        perror("worker: waitpid");
+    struct run_request request;
+    if (strncmp(line, run_prefix, sizeof run_prefix - 1) != 0 ||
+        parse_run(line + sizeof run_prefix - 1, &request) < 0)
+        return -1;
+    struct slot *slot = NULL;
+    for (int i = 0; i < limit; ++i) {
+        if (slots[i].used && strcmp(slots[i].id, request.id) == 0)
+            return -1;
+        if (!slots[i].used && slot == NULL)
+            slot = &slots[i];
+    }
+    if (slot == NULL)
+        return -1;
+
+    long long started = monotonic_ms();
+    if (started < 0)
+        return -1;
+    char *output = malloc(OUTPUT_MAX);
+    if (output == NULL)
+        return -1;
+    int out_fd;
+    pid_t pid = run_job(request.command, &out_fd);
+    if (pid < 0) {
+        free(output);
         return -1;
     }
-    if (n < 0)
-        return -1;
-    return report_job(fd, request->id, output, length, status);
+    *slot = (struct slot){ .used = 1, .pid = pid, .out_fd = out_fd,
+                          .deadline_ms = started + request.timeout * 1000LL,
+                          .out = output };
+    memcpy(slot->id, request.id, strlen(request.id) + 1);
+    return 0;
+}
+
+static int worker_loop(int fd, int limit)
+{
+    char line[PROTO_LINE];
+    size_t length = 0;
+    for (;;) {
+        long long now = monotonic_ms();
+        if (now < 0)
+            return -1;
+        int timeout = -1;
+        struct pollfd watched[K_MAX + 2] = {
+            { .fd = fd, .events = POLLIN },
+            { .fd = child_events[0], .events = POLLIN }
+        };
+        for (int i = 0; i < limit; ++i) {
+            struct slot *slot = &slots[i];
+            watched[i + 2] = (struct pollfd){ .fd = -1, .events = POLLIN };
+            if (!slot->used)
+                continue;
+            if (slot->out_fd < 0) {
+                int status;
+                pid_t done = waitpid(slot->pid, &status, WNOHANG);
+                if (done < 0 && errno == EINTR) {
+                    timeout = 0;
+                    continue;
+                }
+                if (done < 0)
+                    return -1;
+                if (done > 0) {
+                    int result = report_job(fd, slot, status);
+                    free(slot->out);
+                    slot->used = 0;
+                    if (result < 0)
+                        return -1;
+                    continue;
+                }
+            }
+            watched[i + 2].fd = slot->out_fd;
+            if (slot->why == WHY_NONE) {
+                long long remaining = slot->deadline_ms - now;
+                if (remaining <= 0)
+                    stop_job(slot, WHY_TIMEOUT);
+                else if (timeout < 0 || remaining < timeout)
+                    timeout = (int)remaining;
+            }
+        }
+
+        if (poll(watched, limit + 2, timeout) < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (watched[1].revents & POLLIN) {
+            char pending[128];
+            (void)read(child_events[0], pending, sizeof pending);
+        }
+        for (int i = 0; i < limit; ++i) {
+            if (watched[i + 2].revents && drain_job(&slots[i]) < 0)
+                return -1;
+        }
+        if (watched[0].revents) {
+            /* Keep partial protocol lines from blocking job deadlines. */
+            char input[PROTO_LINE];
+            ssize_t n = recv(fd, input, sizeof input, MSG_DONTWAIT);
+            if (n == 0)
+                return length == 0 ? 0 : -1;
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                    continue;
+                return -1;
+            }
+            for (ssize_t i = 0; i < n; ++i) {
+                if (input[i] == '\n') {
+                    if (length > 0 && line[length - 1] == '\r')
+                        --length;
+                    line[length] = '\0';
+                    if (handle_command(line, limit) < 0) {
+                        fprintf(stderr, "worker: cannot handle server command\n");
+                        return -1;
+                    }
+                    length = 0;
+                } else {
+                    if (length == sizeof line - 1 || input[i] == '\0')
+                        return -1;
+                    line[length++] = input[i];
+                }
+            }
+        }
+    }
+}
+
+static void cleanup_jobs(int limit)
+{
+    for (int i = 0; i < limit; ++i) {
+        if (slots[i].used)
+            stop_job(&slots[i], WHY_TERM);
+    }
+    for (int i = 0; i < limit; ++i) {
+        struct slot *slot = &slots[i];
+        if (!slot->used)
+            continue;
+        if (slot->out_fd >= 0)
+            close(slot->out_fd);
+        while (waitpid(slot->pid, NULL, 0) < 0 && errno == EINTR)
+            continue;
+        free(slot->out);
+    }
 }
 
 int main(int argc, char *argv[])
 {
     long port, k = 1;
     int fd;
-    char line[PROTO_LINE];
 
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);   /* one event, one line, in order */
@@ -231,35 +374,20 @@ int main(int argc, char *argv[])
     }
     printf("worker: connected to %s:%s, K=%ld\n", argv[1], argv[2], k);
 
-    memset(slots, 0, sizeof slots);
-
-    /* TODO(worker owner): replace with the poll() loop described above. */
-    int received;
-    while ((received = recv_line(fd, line, sizeof line)) == 1) {
-        static const char run_prefix[] = MSG_RUN " ";
-        struct run_request request;
-
-        if (strncmp(line, run_prefix, sizeof run_prefix - 1) != 0) {
-            printf("worker: got \"%s\" (not handled yet)\n", line);
-            continue;
-        }
-        if (parse_run(line + sizeof run_prefix - 1, &request) != 0) {
-            fprintf(stderr, "worker: malformed RUN\n");
-            close(fd);
-            return 1;
-        }
-        if (run_and_report(fd, &request) < 0) {
-            close(fd);
-            return 1;
-        }
-    }
-
-    if (received < 0) {
-        perror("worker: receive");
+    struct sigaction action = { .sa_handler = child_changed, .sa_flags = SA_NOCLDSTOP };
+    sigemptyset(&action.sa_mask);
+    if (pipe(child_events) < 0 ||
+        set_cloexec(child_events[0]) < 0 || set_cloexec(child_events[1]) < 0 ||
+        nonblocking(child_events[1]) < 0 || sigaction(SIGCHLD, &action, NULL) < 0) {
+        perror("worker: child notifications");
         close(fd);
         return 1;
     }
-    printf("worker: server closed the connection\n");
+
+    int result = worker_loop(fd, (int)k);
+    if (result == 0)
+        printf("worker: server closed the connection\n");
+    cleanup_jobs((int)k);
     close(fd);
-    return 0;
+    return result < 0 ? 1 : 0;
 }
