@@ -9,8 +9,8 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1-6 and 9 are written.
-# TODO(testing owner): rows 7-8 and 10-13.
+# Status: the shared helpers and rows 1-7 and 9 are written.
+# TODO(testing owner): rows 8 and 10-13.
 
 set -u
 # jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
@@ -230,7 +230,28 @@ row6() {
     fi
 }
 
-row7()  { todo 7  "8 clients at once submit 'sleep 2' 10: 8 ids within 2 s, all DONE 0 within 25 s"; }
+# ---- row 7: eight clients at once ---------------------------------------
+row7() {
+    local pids=() ids=() i
+    for i in {1..8}; do
+        timeout 2 $C submit "sleep 2" 10 >"$LOGS/row7.$i" 2>&1 &
+        pids+=($!)
+    done
+    # by pid: a bare wait would also wait for the server and the worker
+    wait "${pids[@]}"
+    mapfile -t ids < <(cat "$LOGS"/row7.{1..8} | grep -xE 'T[0-9]+-[0-9]+' | sort -u)
+    if [[ ${#ids[@]} -ne 8 ]]; then
+        fail 7 "different ids within 2 s: ${#ids[@]}, want 8 (see $LOGS/row7.*)"
+        return
+    fi
+    pass 7 "8 clients at once got 8 different ids within 2 s"
+    if wait_all_done 25 "sleep 2" "${ids[@]}"; then
+        pass 7 "8 jobs DONE 0 within 25 s"
+    else
+        fail 7 "not all DONE 0 after 25 s: $OUT"
+    fi
+}
+
 row8()  { todo 8  "nc 127.0.0.1 5000 stays silent; submit 'echo x' 10 still gets an id within 2 s"; }
 
 # ---- row 9: unknown id ----------------------------------------------------
