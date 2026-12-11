@@ -35,7 +35,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -78,6 +80,22 @@ struct worker {
     pthread_mutex_t send;   /* one writer at a time on its socket           */
 };
 static struct worker workers[MAX_WORKERS];
+
+/* RUN and KILL are sent while holding `lock`: a worker that stops reading
+ * its socket would otherwise stop the whole server. */
+#define WORKER_SEND_SEC 2
+
+/* fsync a directory, so a file just created or renamed in it survives a
+ * power cut too (fsync of the file alone does not save its name). */
+static void fsync_dir(const char *dir)
+{
+    int d = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+    if (d >= 0) {
+        fsync(d);
+        close(d);
+    }
+}
 
 static int is_final(enum state s)
 {
@@ -137,7 +155,7 @@ static long find_job(const char *id)
     len = strlen(prefix);
     if (strncmp(id, prefix, len) != 0 || parse_long(id + len, 1, LONG_MAX, &n) != 0)
         return -1;
-    if (n > njobs)
+    if (n > njobs || strcmp(jobs[n - 1].id, id) != 0)   /* "T12-07" is not T12-7 */
         return -1;
     return n - 1;
 }
@@ -263,6 +281,11 @@ static int send_to_worker(int w, const char *line)
         return -1;
     pthread_mutex_lock(&workers[w].send);
     r = send_line(workers[w].fd, "%s", line);
+    if (r != 0)
+        /* the socket has a send timeout (WORKER_SEND_SEC): a worker that does
+         * not read is cut off here; its reader thread then sees EOF and
+         * worker_gone() requeues its jobs */
+        shutdown(workers[w].fd, SHUT_RDWR);
     pthread_mutex_unlock(&workers[w].send);
     return r;
 }
@@ -504,7 +527,10 @@ static int save_output(const char *id, const char *buf, size_t n)
         return -1;
     }
     close(f);
-    return rename(tmp, path);
+    if (rename(tmp, path) != 0)
+        return -1;
+    fsync_dir(OUTPUT_DIR);
+    return 0;
 }
 
 /* REPORT <id> <n> <STATE> has arrived with its n bytes of output. */
@@ -575,6 +601,10 @@ static void serve_worker(int fd, const char *hello)
     }
     workers[w].alive = 1;
     workers[w].fd = fd;
+    {
+        struct timeval limit = { .tv_sec = WORKER_SEND_SEC, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
+    }
     workers[w].k = (int)k;
     workers[w].busy = 0;
     printf("server: worker %d connected, K=%ld\n", w, k);
@@ -660,6 +690,7 @@ int main(int argc, char *argv[])
         return 1;
     }
     set_cloexec(jfd);
+    fsync_dir(".");                             /* jobs.log may be new */
 
     /* 2. SIGTERM sets a flag; the loop below checks it twice a second */
     memset(&sa, 0, sizeof sa);
