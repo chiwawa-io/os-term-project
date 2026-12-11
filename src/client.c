@@ -7,9 +7,7 @@
  *
  * What to print and which exit code: docs/PROTOCOL.md §4. The test script
  * compares the FIRST line of stdout and the exit code, so stdout gets the
- * contract line only; every diagnostic goes to stderr.
- *
- * Skeleton status: arguments and connect are done; the four verbs are TODO. */
+ * contract line only; every diagnostic goes to stderr. */
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -120,13 +118,49 @@ static int do_cancel(int fd, const char *id)
  *                 are, add nothing (no '\n'), exit 0.
  *                 "<id> NOT FINISHED": that line to STDERR, exit 1.
  *                 "<id> UNKNOWN": that line to stdout, exit 2.
- * TODO(protocol owner): read the n bytes in chunks with read_exact() and
- * write_all(STDOUT_FILENO, ...); n may be up to OUTPUT_MAX. */
+ * The answer ends after exactly n bytes, not at EOF and not at a '\n':
+ * the output itself may hold any bytes, '\n' included. They go out with
+ * write_all() only; printf is never used on this path, so stdio buffering
+ * cannot reorder or add anything. If the connection breaks mid-way, the
+ * chunks read before it are already on stdout; exit code 4 says the
+ * output is incomplete. */
 static int do_fetch(int fd, const char *id)
 {
-    (void)fd; (void)id;
-    fprintf(stderr, "client: fetch is not implemented yet\n");
-    return EXIT_USAGE;
+    char line[PROTO_LINE], buf[65536];
+    size_t n = strlen(MSG_OUT);
+    long left;
+
+    if (send_line(fd, MSG_FETCH " %s", id) != 0)
+        return lost();
+    if (recv_answer(fd, line, sizeof line) != 0)
+        return EXIT_USAGE;
+
+    if (ends_with(line, ANS_NOT_FINISHED)) {
+        fprintf(stderr, "%s\n", line);
+        return EXIT_FINISHED;
+    }
+    if (ends_with(line, ANS_UNKNOWN)) {
+        printf("%s\n", line);
+        return EXIT_UNKNOWN;
+    }
+    if (strncmp(line, MSG_OUT, n) != 0 || line[n] != ' ' ||
+        parse_long(line + n + 1, 0, OUTPUT_MAX, &left) != 0) {
+        fprintf(stderr, "client: unexpected answer: %s\n", line);
+        return EXIT_USAGE;
+    }
+
+    while (left > 0) {
+        size_t chunk = (size_t)left < sizeof buf ? (size_t)left : sizeof buf;
+
+        if (read_exact(fd, buf, chunk) != 0)
+            return lost();
+        if (write_all(STDOUT_FILENO, buf, chunk) != 0) {
+            perror("client: write");
+            return EXIT_USAGE;
+        }
+        left -= (long)chunk;
+    }
+    return EXIT_OK;
 }
 
 int main(int argc, char *argv[])
