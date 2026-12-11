@@ -9,8 +9,8 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1-5 and 9 are written.
-# TODO(testing owner): rows 6-8 and 10-13.
+# Status: the shared helpers and rows 1-6 and 9 are written.
+# TODO(testing owner): rows 7-8 and 10-13.
 
 set -u
 # jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
@@ -70,6 +70,29 @@ wait_status() {
         [[ "$OUT" == "$id $state" ]] && return 0
         [[ $(now_ms) -ge $end ]] && return 1
         sleep 0.2
+    done
+}
+
+all_done() {
+    local id
+    for id in "$@"; do
+        run $C status "$id"
+        [[ "$OUT" == "$id DONE 0" ]] || return 1
+    done
+}
+
+# wait until every job is DONE 0; sets MAX, the most copies of the command that
+# were seen running at the same moment
+wait_all_done() {
+    local seconds=$1 cmdline=$2 n
+    local end=$(($(now_ms) + seconds * 1000))
+    shift 2
+    MAX=0
+    until all_done "$@"; do
+        [[ $(now_ms) -ge $end ]] && return 1
+        n=$(pgrep -xfc -- "$cmdline")
+        [[ $n -gt $MAX ]] && MAX=$n
+        sleep 0.5
     done
 }
 
@@ -188,7 +211,25 @@ row5() {
     run $C status "$ID"; expect 5 "status after the cancel" "$ID CANCELLED" 0
 }
 
-row6()  { todo 6  "K=1, three 'sleep 3': pgrep -xfc 'sleep 3' never > 1; all DONE 0 within 12 s"; }
+# ---- row 6: K=1 runs one job at a time ----------------------------------
+row6() {
+    local ids=() _
+    for _ in 1 2 3; do
+        submit_job 6 "sleep 3" 10 || return
+        ids+=("$ID")
+    done
+    if wait_all_done 12 "sleep 3" "${ids[@]}"; then
+        pass 6 "three jobs DONE 0 within 12 s"
+    else
+        fail 6 "not all DONE 0 after 12 s: $OUT"
+    fi
+    if [[ $MAX -eq 1 ]]; then
+        pass 6 "never more than one 'sleep 3' at once"
+    else
+        fail 6 "'sleep 3' running at once: $MAX, want 1"
+    fi
+}
+
 row7()  { todo 7  "8 clients at once submit 'sleep 2' 10: 8 ids within 2 s, all DONE 0 within 25 s"; }
 row8()  { todo 8  "nc 127.0.0.1 5000 stays silent; submit 'echo x' 10 still gets an id within 2 s"; }
 
