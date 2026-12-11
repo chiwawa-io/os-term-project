@@ -90,12 +90,30 @@ static int do_status(int fd, const char *id)
 }
 
 /* CANCEL <id>  ->  "<id> CANCELLED" (0), "<id> ALREADY FINISHED" (1),
- *                  "<id> UNKNOWN" (2). TODO(protocol owner). */
+ *                  "<id> UNKNOWN" (2). Any other line is not in the
+ * protocol: it goes to stderr, not stdout, so a test never mistakes it
+ * for an answer. */
 static int do_cancel(int fd, const char *id)
 {
-    (void)fd; (void)id;
-    fprintf(stderr, "client: cancel is not implemented yet\n");
-    return EXIT_USAGE;
+    char line[PROTO_LINE];
+    int rc;
+
+    if (send_line(fd, MSG_CANCEL " %s", id) != 0)
+        return lost();
+    if (recv_answer(fd, line, sizeof line) != 0)
+        return EXIT_USAGE;
+    if (ends_with(line, ST_CANCELLED))
+        rc = EXIT_OK;
+    else if (ends_with(line, ANS_ALREADY_FINISHED))
+        rc = EXIT_FINISHED;
+    else if (ends_with(line, ANS_UNKNOWN))
+        rc = EXIT_UNKNOWN;
+    else {
+        fprintf(stderr, "client: unexpected answer: %s\n", line);
+        return EXIT_USAGE;
+    }
+    printf("%s\n", line);
+    return rc;
 }
 
 /* FETCH <id>  ->  "OUT <n>" then exactly n bytes: write them to stdout as they
