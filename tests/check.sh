@@ -9,8 +9,8 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1-7 and 9 are written.
-# TODO(testing owner): rows 8 and 10-13.
+# Status: the shared helpers and rows 1-9 are written.
+# TODO(testing owner): rows 10-13.
 
 set -u
 # jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
@@ -252,7 +252,22 @@ row7() {
     fi
 }
 
-row8()  { todo 8  "nc 127.0.0.1 5000 stays silent; submit 'echo x' 10 still gets an id within 2 s"; }
+# ---- row 8: a silent client does not block the others -------------------
+row8() {
+    local nc_pid
+    nc 127.0.0.1 $PORT </dev/null >/dev/null 2>&1 &
+    nc_pid=$!
+    sleep 0.5
+    if CLIENT_LIMIT=2 submit_job 8 "echo x" 10; then
+        if kill -0 "$nc_pid" 2>/dev/null; then
+            pass 8 "id within 2 s while nc is silent"
+        else
+            fail 8 "nc did not stay connected, so nothing was tested"
+        fi
+    fi
+    kill "$nc_pid" 2>/dev/null
+    wait "$nc_pid" 2>/dev/null
+}
 
 # ---- row 9: unknown id ----------------------------------------------------
 row9() {
