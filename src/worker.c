@@ -149,25 +149,52 @@ static void stop_job(struct slot *slot, enum kill_reason why)
         perror("worker: kill job group");
 }
 
+/* Keep SIGTERM responsive even while the server is not reading reports. */
+static int send_report_bytes(int fd, const char *bytes, size_t length)
+{
+    while (length > 0) {
+        if (terminating)
+            return -1;
+        ssize_t sent = send(fd, bytes, length, MSG_DONTWAIT);
+        if (sent > 0) {
+            bytes += sent;
+            length -= (size_t)sent;
+            continue;
+        }
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+            return -1;
+        struct pollfd writable = { .fd = fd, .events = POLLOUT };
+        if (poll(&writable, 1, 100) < 0 && errno != EINTR)
+            return -1;
+    }
+    return 0;
+}
+
 static int report_job(int fd, const struct slot *slot, int status)
 {
     const char *id = slot->id;
     size_t length = slot->out_len;
+    char header[PROTO_LINE];
     int result;
     if (slot->why == WHY_TIMEOUT)
-        result = send_line(fd, MSG_REPORT " %s %zu " ST_KILLED_TIMEOUT, id, length);
+        result = snprintf(header, sizeof header, MSG_REPORT " %s %zu " ST_KILLED_TIMEOUT "\n", id, length);
     else if (slot->why == WHY_CANCEL)
-        result = send_line(fd, MSG_REPORT " %s %zu " ST_CANCELLED, id, length);
+        result = snprintf(header, sizeof header, MSG_REPORT " %s %zu " ST_CANCELLED "\n", id, length);
     else if (WIFEXITED(status))
-        result = send_line(fd, MSG_REPORT " %s %zu " ST_DONE " %d",
+        result = snprintf(header, sizeof header, MSG_REPORT " %s %zu " ST_DONE " %d\n",
                            id, length, WEXITSTATUS(status));
     else if (WIFSIGNALED(status))
-        result = send_line(fd, MSG_REPORT " %s %zu " ST_KILLED_SIGNAL " %d",
+        result = snprintf(header, sizeof header, MSG_REPORT " %s %zu " ST_KILLED_SIGNAL " %d\n",
                            id, length, WTERMSIG(status));
     else
         return -1;
 
-    return result < 0 ? -1 : write_all(fd, slot->out, length);
+    if (result < 0 || (size_t)result >= sizeof header ||
+        send_report_bytes(fd, header, (size_t)result) < 0)
+        return -1;
+    return send_report_bytes(fd, slot->out, length);
 }
 
 static int drain_job(struct slot *slot)
@@ -359,6 +386,7 @@ static void cleanup_jobs(int report_fd, int limit)
         if (slots[i].used)
             stop_job(&slots[i], WHY_TERM);
     }
+    long long deadline = monotonic_ms() + 1500;
     for (int i = 0; i < limit; ++i) {
         struct slot *slot = &slots[i];
         if (!slot->used)
@@ -366,11 +394,20 @@ static void cleanup_jobs(int report_fd, int limit)
         if (slot->out_fd >= 0)
             close(slot->out_fd);
         pid_t done;
-        do {
-            done = waitpid(slot->pid, NULL, 0);
-        } while (done < 0 && errno == EINTR);
+        for (;;) {
+            done = waitpid(slot->pid, NULL, WNOHANG);
+            if (done > 0 || (done < 0 && errno != EINTR))
+                break;
+            long long now = monotonic_ms();
+            if (now < 0 || now >= deadline)
+                break;
+            if (done == 0)
+                (void)poll(NULL, 0, 10);
+        }
         if (done < 0)
             perror("worker: waitpid on shutdown");
+        else if (done == 0)
+            fprintf(stderr, "worker: job %s still exiting at shutdown\n", slot->id);
         /* Stop after a short write so later headers cannot corrupt the frame. */
         if (report_fd >= 0 && report_termination(report_fd, slot) < 0)
             report_fd = -1;
@@ -456,5 +493,5 @@ int main(int argc, char *argv[])
     cleanup_jobs(result > 0 ? fd : -1, (int)k);
     close_child_events();
     close(fd);
-    return result < 0 ? 1 : 0;
+    return result < 0 && !terminating ? 1 : 0;
 }
