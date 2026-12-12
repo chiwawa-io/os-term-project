@@ -91,19 +91,23 @@ does not rebuild text; it only picks the exit code.
 
 The client checks its arguments before it connects (bad ones: exit 4, nothing
 is sent). After that, everything that is not a whole answer from the table
-above is exit 4, with one line on stderr and nothing more on stdout:
+above is exit 4 with one line on stderr; stdout gets nothing (but see the
+last row):
 
 | What happened | stderr | Exit |
 |---|---|---|
 | the request could not be sent (server gone) | `client: connection lost` | 4 |
 | EOF before the answer line, or in the middle of it | `client: connection lost` | 4 |
 | `ERR <text>` | `client: <text>` | 4 |
-| a line that is not in the table, e.g. `OUT abc`, `OUT <n>` with `<n>` > `OUTPUT_MAX`, `<id> RUNNING` to a cancel | `client: unexpected answer: <line>` | 4 |
+| `cancel`/`fetch` got a line they do not expect, e.g. `OUT abc`, `OUT <n>` with `<n>` > `OUTPUT_MAX`, `<id> RUNNING` to a cancel | `client: unexpected answer: <line>` | 4 |
 | EOF before all `<n>` bytes of a fetch | `client: connection lost` | 4 |
 
 In the last case the bytes read before the break may already be on stdout
 (the client copies the output in 64 KiB pieces, it does not hold 1 MiB in
 memory). Exit code 4 is what says the output is incomplete.
+
+`submit` and `status` do not check the words of the line: by the rule above
+they print what the server sent. Only `ERR` and a broken line are errors there.
 
 Client exit codes (also in `src/common.h`):
 
