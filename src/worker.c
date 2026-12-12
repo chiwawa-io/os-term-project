@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -114,12 +115,14 @@ static pid_t run_job(const char *command, int *out_fd)
 }
 
 static int child_events[2];
+static volatile sig_atomic_t terminating;
 
 static void child_changed(int signo)
 {
     int saved = errno;
     char byte = 0;
-    (void)signo;
+    if (signo == SIGTERM)
+        terminating = 1;
     /* A full pipe already contains a wakeup. */
     (void)write(child_events[1], &byte, 1);
     errno = saved;
@@ -240,7 +243,7 @@ static int worker_loop(int fd, int limit)
 {
     char line[PROTO_LINE];
     size_t length = 0;
-    for (;;) {
+    while (!terminating) {
         long long now = monotonic_ms();
         if (now < 0)
             return -1;
@@ -287,6 +290,8 @@ static int worker_loop(int fd, int limit)
                 continue;
             return -1;
         }
+        if (terminating)
+            break;
         if (watched[1].revents & POLLIN) {
             char pending[128];
             (void)read(child_events[0], pending, sizeof pending);
@@ -306,7 +311,7 @@ static int worker_loop(int fd, int limit)
                     continue;
                 return -1;
             }
-            for (ssize_t i = 0; i < n; ++i) {
+            for (ssize_t i = 0; i < n && !terminating; ++i) {
                 if (input[i] == '\n') {
                     if (length > 0 && line[length - 1] == '\r')
                         --length;
@@ -324,9 +329,31 @@ static int worker_loop(int fd, int limit)
             }
         }
     }
+    return 1;
 }
 
-static void cleanup_jobs(int limit)
+/* During shutdown a slow or disconnected server must never delay exit. */
+static int report_termination(int fd, const struct slot *slot)
+{
+    char header[PROTO_LINE];
+    int length = snprintf(header, sizeof header,
+                          MSG_REPORT " %s %zu " ST_KILLED_SIGNAL " %d\n",
+                          slot->id, slot->out_len, SIGKILL);
+    if (length < 0 || (size_t)length >= sizeof header)
+        return -1;
+    struct iovec parts[] = {
+        { .iov_base = header, .iov_len = (size_t)length },
+        { .iov_base = slot->out, .iov_len = slot->out_len }
+    };
+    struct msghdr message = { .msg_iov = parts, .msg_iovlen = 2 };
+    ssize_t sent;
+    do {
+        sent = sendmsg(fd, &message, MSG_DONTWAIT);
+    } while (sent < 0 && errno == EINTR);
+    return sent >= 0 && (size_t)sent == (size_t)length + slot->out_len ? 0 : -1;
+}
+
+static void cleanup_jobs(int report_fd, int limit)
 {
     for (int i = 0; i < limit; ++i) {
         if (slots[i].used)
@@ -338,8 +365,15 @@ static void cleanup_jobs(int limit)
             continue;
         if (slot->out_fd >= 0)
             close(slot->out_fd);
-        while (waitpid(slot->pid, NULL, 0) < 0 && errno == EINTR)
-            continue;
+        pid_t done;
+        do {
+            done = waitpid(slot->pid, NULL, 0);
+        } while (done < 0 && errno == EINTR);
+        if (done < 0)
+            perror("worker: waitpid on shutdown");
+        /* Stop after a short write so later headers cannot corrupt the frame. */
+        if (report_fd >= 0 && report_termination(report_fd, slot) < 0)
+            report_fd = -1;
         free(slot->out);
     }
 }
@@ -351,7 +385,9 @@ static int open_child_events(void)
     if (pipe(child_events) < 0)
         return -1;
     if (set_cloexec(child_events[0]) == 0 && set_cloexec(child_events[1]) == 0 &&
-        nonblocking(child_events[1]) == 0 && sigaction(SIGCHLD, &action, NULL) == 0)
+        nonblocking(child_events[1]) == 0 &&
+        sigaction(SIGTERM, &action, NULL) == 0 &&
+        sigaction(SIGCHLD, &action, NULL) == 0)
         return 0;
 
     int saved = errno;
@@ -367,8 +403,9 @@ static void close_child_events(void)
     sigset_t signals;
     sigemptyset(&signals);
     sigaddset(&signals, SIGCHLD);
+    sigaddset(&signals, SIGTERM);
     if (sigprocmask(SIG_BLOCK, &signals, NULL) < 0) {
-        perror("worker: block SIGCHLD");
+        perror("worker: block shutdown signals");
         return;
     }
     close(child_events[0]);
@@ -414,7 +451,9 @@ int main(int argc, char *argv[])
     int result = worker_loop(fd, (int)k);
     if (result == 0)
         printf("worker: server closed the connection\n");
-    cleanup_jobs((int)k);
+    if (result > 0)
+        printf("worker: shutting down on SIGTERM\n");
+    cleanup_jobs(result > 0 ? fd : -1, (int)k);
     close_child_events();
     close(fd);
     return result < 0 ? 1 : 0;
