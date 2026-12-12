@@ -9,8 +9,8 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1-9 are written.
-# TODO(testing owner): rows 10-13.
+# Status: the shared helpers and rows 1-10 are written.
+# TODO(testing owner): rows 11-13.
 
 set -u
 # jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
@@ -116,6 +116,14 @@ expect_processes() {
 }
 
 count_fds() { ls "/proc/$1/fd" | wc -l; }
+
+# a dead process has no zombies and no open files: that must not count as a pass
+expect_alive() {
+    local row=$1 name=$2 pid=$3
+    kill -0 "$pid" 2>/dev/null && return 0
+    fail "$row" "$name (pid $pid) is not running, so nothing was checked"
+    return 1
+}
 
 start_server() {
     ./server $PORT >>"$LOGS/server.log" 2>&1 &
@@ -275,7 +283,26 @@ row9() {
     expect 9 "unknown id" "T12-99999 UNKNOWN" 2
 }
 
-row10() { todo 10 "ps -o pid,ppid,stat,comm --ppid <worker pid>: no Z"; }
+# ---- row 10: no zombies under the worker --------------------------------
+row10() {
+    local ids=() _ zombies
+    expect_alive 10 worker "$WORKER_PID" || return
+    for _ in 1 2 3; do
+        submit_job 10 "echo z" 10 || return
+        ids+=("$ID")
+    done
+    if ! wait_all_done 5 "echo z" "${ids[@]}"; then
+        fail 10 "jobs not DONE 0 after 5 s: $OUT"
+        return
+    fi
+    zombies=$(ps -o pid,ppid,stat,comm --ppid "$WORKER_PID" | awk 'NR > 1 && $3 ~ /^Z/')
+    if [[ -z "$zombies" ]]; then
+        pass 10 "no zombie children of the worker"
+    else
+        fail 10 "zombie children of the worker: $zombies"
+    fi
+}
+
 row11() { todo 11 "ls /proc/<pid>/fd | wc -l same before/after 100 'echo hi' (server and worker)"; }
 row12() { todo 12 "kill -TERM worker mid 'sleep 30' -> KILLED SIGNAL 9; server TERM; restart at once"; }
 row13() { todo 13 "kill -9 server with A done, B running, C queued; restart; nothing lost, ids continue"; }
