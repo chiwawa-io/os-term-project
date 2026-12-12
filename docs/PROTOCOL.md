@@ -17,6 +17,11 @@ A change to it is agreed by the whole team first, then made here and in
   `REPORT`. Their line holds the length `<n>`, and **exactly `<n>` bytes follow**,
   with nothing added (no trailing `\n`). Read them with `read_exact()`.
 - A line that is too long, malformed, or cut by EOF ends that connection.
+- TCP is a byte stream: one `write` on one side is not one `read` on the other.
+  A line may arrive in pieces, or two messages in one `read`. So a message
+  ends **only** where its framing says: a line at its `\n`, raw bytes after
+  exactly `<n>` of them. EOF is never an end marker; EOF before the end is a
+  broken message.
 
 ## 2. Who connects
 
@@ -68,6 +73,24 @@ does not rebuild text; it only picks the exit code.
   job: the server journals `CANCELLED`, answers at once, then sends `KILL` to the
   worker. Its later `REPORT` only frees the slot; the state stays `CANCELLED`.
 - `CANCEL` of `DONE`/`KILLED`/`CANCELLED` answers `ALREADY FINISHED`.
+
+### When the answer is broken
+
+The client checks its arguments before it connects (bad ones: exit 4, nothing
+is sent). After that, everything that is not a whole answer from the table
+above is exit 4, with one line on stderr and nothing more on stdout:
+
+| What happened | stderr | Exit |
+|---|---|---|
+| the request could not be sent (server gone) | `client: connection lost` | 4 |
+| EOF before the answer line, or in the middle of it | `client: connection lost` | 4 |
+| `ERR <text>` | `client: <text>` | 4 |
+| a line that is not in the table, e.g. `OUT abc`, `OUT <n>` with `<n>` > `OUTPUT_MAX`, `<id> RUNNING` to a cancel | `client: unexpected answer: <line>` | 4 |
+| EOF before all `<n>` bytes of a fetch | `client: connection lost` | 4 |
+
+In the last case the bytes read before the break may already be on stdout
+(the client copies the output in 64 KiB pieces, it does not hold 1 MiB in
+memory). Exit code 4 is what says the output is incomplete.
 
 Client exit codes (also in `src/common.h`):
 
