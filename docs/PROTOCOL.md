@@ -68,7 +68,20 @@ does not rebuild text; it only picks the exit code.
 | any malformed request | `ERR <text>` | nothing; `client: <text>` to stderr | 4 |
 
 - `<timeout>`: whole seconds, `1`..`TIMEOUT_MAX`. `<prio>`: `0`..`9`, the client
-  sends `0` when the user gives none.
+  sends `0` when the user gives none. Spaces between `<prio>` and `<cmd>` are
+  skipped, so `<cmd>` never starts with a space (`sh -c` does not care).
+- `<id>` in a request: no spaces, shorter than `ID_MAX`.
+- The server sends the id of a `SUBMIT` only after the job's journal line is on
+  the disk. The other way round is possible: if the client dies after sending
+  `SUBMIT`, the job is saved and runs, but nobody saw its id. Nothing is lost
+  on the server, the user just has to submit again.
+- `OUT 0` (no bytes follow) is a normal answer: a finished job that printed
+  nothing, or a job cancelled while `QUEUED`, which never ran.
+- `ERR` texts the server uses: `bad submit` (a field is out of range or the
+  command is empty or too long), `unknown request` (anything else it cannot
+  parse, an empty line included), `the job could not be saved` /
+  `the cancel could not be saved` (the journal write failed: nothing changed,
+  the request may be sent again).
 - `CANCEL` of a `QUEUED` job removes it from the queue. `CANCEL` of a `RUNNING`
   job: the server journals `CANCELLED`, answers at once, then sends `KILL` to the
   worker. Its later `REPORT` only frees the slot; the state stays `CANCELLED`.
