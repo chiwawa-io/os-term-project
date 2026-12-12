@@ -21,6 +21,7 @@ PORT=5000
 C="./client 127.0.0.1 $PORT"
 LOGS=tests/logs
 CLIENT_LIMIT=5
+START_LIMIT=5
 mkdir -p "$LOGS"
 
 PASS=0 FAIL=0 TODO=0
@@ -134,15 +135,30 @@ expect_alive() {
     return 1
 }
 
+# not a fixed sleep: a server that replays a long journal from a Windows disk
+# (/mnt/c in WSL) needs more than a second before it listens (tests/BUGS.md, 3)
+wait_new_line() {
+    local file=$1 pattern=$2 before=$3
+    local end=$(($(now_ms) + START_LIMIT * 1000))
+    until [[ $(grep -c -- "$pattern" "$file") -gt $before ]]; do
+        [[ $(now_ms) -ge $end ]] && return 1
+        sleep 0.1
+    done
+}
+
 start_server() {
+    local line="^server: listening on port $PORT" before
+    before=$(grep -c -- "$line" "$LOGS/server.log")
     ./server $PORT >>"$LOGS/server.log" 2>&1 &
     SERVER_PID=$!
-    sleep 0.5
+    wait_new_line "$LOGS/server.log" "$line" "$before"
 }
 start_worker() {   # start_worker <K>
+    local line="^worker: connected to 127.0.0.1:$PORT, K=$1" before
+    before=$(grep -c -- "$line" "$LOGS/worker.log")
     ./worker 127.0.0.1 $PORT "$1" >>"$LOGS/worker.log" 2>&1 &
     WORKER_PID=$!
-    sleep 0.5
+    wait_new_line "$LOGS/worker.log" "$line" "$before"
 }
 
 cleanup() {
@@ -342,7 +358,6 @@ row11() {
 
 # ---- row 12: SIGTERM stops the worker and the server cleanly -------------
 row12() {
-    local started
     expect_alive 12 worker "$WORKER_PID" || return
     submit_job 12 "sleep 30" 60 || return
     sleep 1
@@ -362,7 +377,6 @@ row12() {
     [[ "$OUT" == "$ID KILLED SIGNAL 9" ]] || run $C cancel "$ID"
     expect_processes 12 "sleep 30" 0
 
-    started=$(grep -c "^server: listening on port $PORT" "$LOGS/server.log")
     kill -TERM "$SERVER_PID"
     if wait_gone "$SERVER_PID" 2; then
         pass 12 "server exited within 2 s of TERM"
@@ -370,9 +384,7 @@ row12() {
         fail 12 "server still running 2 s after TERM"
         kill -KILL "$SERVER_PID"
     fi
-    start_server
-    if kill -0 "$SERVER_PID" 2>/dev/null &&
-       [[ $(grep -c "^server: listening on port $PORT" "$LOGS/server.log") -gt $started ]]; then
+    if start_server && kill -0 "$SERVER_PID" 2>/dev/null; then
         pass 12 "./server $PORT started again at once"
     else
         fail 12 "./server $PORT did not start again (see $LOGS/server.log)"
