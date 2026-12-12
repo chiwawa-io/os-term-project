@@ -9,8 +9,8 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1-11 are written.
-# TODO(testing owner): rows 12-13.
+# Status: the shared helpers and rows 1-12 are written.
+# TODO(testing owner): row 13.
 
 set -u
 # jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
@@ -116,6 +116,15 @@ expect_processes() {
 }
 
 count_fds() { ls "/proc/$1/fd" | wc -l; }
+
+wait_gone() {
+    local pid=$1 seconds=$2
+    local end=$(($(now_ms) + seconds * 1000))
+    while ps -o stat= -p "$pid" | grep -qv '^Z'; do
+        [[ $(now_ms) -ge $end ]] && return 1
+        sleep 0.1
+    done
+}
 
 # a dead process has no zombies and no open files: that must not count as a pass
 expect_alive() {
@@ -331,7 +340,46 @@ row11() {
     fi
 }
 
-row12() { todo 12 "kill -TERM worker mid 'sleep 30' -> KILLED SIGNAL 9; server TERM; restart at once"; }
+# ---- row 12: SIGTERM stops the worker and the server cleanly -------------
+row12() {
+    local started
+    expect_alive 12 worker "$WORKER_PID" || return
+    submit_job 12 "sleep 30" 60 || return
+    sleep 1
+    run $C status "$ID"; expect 12 "status before the TERM" "$ID RUNNING" 0
+    expect_processes 12 "sleep 30" 1
+
+    kill -TERM "$WORKER_PID"
+    if wait_gone "$WORKER_PID" 2; then
+        pass 12 "worker exited within 2 s of TERM"
+    else
+        fail 12 "worker still running 2 s after TERM"
+        kill -KILL "$WORKER_PID"
+    fi
+    wait_status "$ID" "KILLED SIGNAL 9" 2
+    expect 12 "status after the worker's TERM" "$ID KILLED SIGNAL 9" 0
+    # back in the queue, it would hold the next worker's only slot for 30 s
+    [[ "$OUT" == "$ID KILLED SIGNAL 9" ]] || run $C cancel "$ID"
+    expect_processes 12 "sleep 30" 0
+
+    started=$(grep -c "^server: listening on port $PORT" "$LOGS/server.log")
+    kill -TERM "$SERVER_PID"
+    if wait_gone "$SERVER_PID" 2; then
+        pass 12 "server exited within 2 s of TERM"
+    else
+        fail 12 "server still running 2 s after TERM"
+        kill -KILL "$SERVER_PID"
+    fi
+    start_server
+    if kill -0 "$SERVER_PID" 2>/dev/null &&
+       [[ $(grep -c "^server: listening on port $PORT" "$LOGS/server.log") -gt $started ]]; then
+        pass 12 "./server $PORT started again at once"
+    else
+        fail 12 "./server $PORT did not start again (see $LOGS/server.log)"
+    fi
+    start_worker 1
+}
+
 row13() { todo 13 "kill -9 server with A done, B running, C queued; restart; nothing lost, ids continue"; }
 
 echo "check.sh: rows ${ROWS[*]:-1-13}"
