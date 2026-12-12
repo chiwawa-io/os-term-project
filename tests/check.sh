@@ -9,8 +9,8 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1-10 are written.
-# TODO(testing owner): rows 11-13.
+# Status: the shared helpers and rows 1-11 are written.
+# TODO(testing owner): rows 12-13.
 
 set -u
 # jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
@@ -303,7 +303,34 @@ row10() {
     fi
 }
 
-row11() { todo 11 "ls /proc/<pid>/fd | wc -l same before/after 100 'echo hi' (server and worker)"; }
+# ---- row 11: no file descriptor leaks over 100 jobs ---------------------
+row11() {
+    local ids=() _ s0 w0 s1 w1
+    expect_alive 11 server "$SERVER_PID" && expect_alive 11 worker "$WORKER_PID" || return
+    s0=$(count_fds "$SERVER_PID"); w0=$(count_fds "$WORKER_PID")
+    for _ in {1..100}; do
+        submit_job 11 "echo hi" 10 || return
+        ids+=("$ID")
+    done
+    if ! wait_all_done 60 "echo hi" "${ids[@]}"; then
+        fail 11 "100 jobs not DONE 0 after 60 s: $OUT"
+        return
+    fi
+    # the server closes a client's socket only after the answer has been sent
+    sleep 0.5
+    s1=$(count_fds "$SERVER_PID"); w1=$(count_fds "$WORKER_PID")
+    if [[ $s0 -eq $s1 ]]; then
+        pass 11 "server fds: $s0 before, $s1 after 100 jobs"
+    else
+        fail 11 "server fds: $s0 before, $s1 after 100 jobs"
+    fi
+    if [[ $w0 -eq $w1 ]]; then
+        pass 11 "worker fds: $w0 before, $w1 after 100 jobs"
+    else
+        fail 11 "worker fds: $w0 before, $w1 after 100 jobs"
+    fi
+}
+
 row12() { todo 12 "kill -TERM worker mid 'sleep 30' -> KILLED SIGNAL 9; server TERM; restart at once"; }
 row13() { todo 13 "kill -9 server with A done, B running, C queued; restart; nothing lost, ids continue"; }
 
