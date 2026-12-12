@@ -344,6 +344,37 @@ static void cleanup_jobs(int limit)
     }
 }
 
+static int open_child_events(void)
+{
+    struct sigaction action = { .sa_handler = child_changed, .sa_flags = SA_NOCLDSTOP };
+    sigemptyset(&action.sa_mask);
+    if (pipe(child_events) < 0)
+        return -1;
+    if (set_cloexec(child_events[0]) == 0 && set_cloexec(child_events[1]) == 0 &&
+        nonblocking(child_events[1]) == 0 && sigaction(SIGCHLD, &action, NULL) == 0)
+        return 0;
+
+    int saved = errno;
+    close(child_events[0]);
+    close(child_events[1]);
+    errno = saved;
+    return -1;
+}
+
+static void close_child_events(void)
+{
+    /* The handler must stop writing before the pipe is closed. */
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &signals, NULL) < 0) {
+        perror("worker: block SIGCHLD");
+        return;
+    }
+    close(child_events[0]);
+    close(child_events[1]);
+}
+
 int main(int argc, char *argv[])
 {
     long port, k = 1;
@@ -374,11 +405,7 @@ int main(int argc, char *argv[])
     }
     printf("worker: connected to %s:%s, K=%ld\n", argv[1], argv[2], k);
 
-    struct sigaction action = { .sa_handler = child_changed, .sa_flags = SA_NOCLDSTOP };
-    sigemptyset(&action.sa_mask);
-    if (pipe(child_events) < 0 ||
-        set_cloexec(child_events[0]) < 0 || set_cloexec(child_events[1]) < 0 ||
-        nonblocking(child_events[1]) < 0 || sigaction(SIGCHLD, &action, NULL) < 0) {
+    if (open_child_events() < 0) {
         perror("worker: child notifications");
         close(fd);
         return 1;
@@ -388,6 +415,7 @@ int main(int argc, char *argv[])
     if (result == 0)
         printf("worker: server closed the connection\n");
     cleanup_jobs((int)k);
+    close_child_events();
     close(fd);
     return result < 0 ? 1 : 0;
 }
