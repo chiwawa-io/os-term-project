@@ -9,8 +9,7 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1-12 are written.
-# TODO(testing owner): row 13.
+# Status: the shared helpers and all rows 1-13 are written.
 
 set -u
 # jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
@@ -392,7 +391,54 @@ row12() {
     start_worker 1
 }
 
-row13() { todo 13 "kill -9 server with A done, B running, C queued; restart; nothing lost, ids continue"; }
+# ---- row 13: kill -9 the server, restart, nothing is lost ---------------
+# The task list gives B as 'sleep 20' with timeout 20 and wants A, B, C DONE 0
+# 12 s after the restart. That cannot pass: B starts again from zero after the
+# restart, and a 20 s job with a 20 s timeout races its own kill. So B gets
+# timeout 30 and the jobs get 30 s; fix both when the assignment text is known.
+row13() {
+    local a b c d
+    kill -TERM "$WORKER_PID" "$SERVER_PID" 2>/dev/null
+    wait_gone "$WORKER_PID" 2; wait_gone "$SERVER_PID" 2
+    rm -rf jobs.log out
+    if ! { start_server && start_worker 1; }; then
+        fail 13 "server or worker did not start on an empty journal"
+        return
+    fi
+
+    submit_job 13 "echo a" 10 || return; a=$ID
+    sleep 2
+    submit_job 13 "sleep 20" 30 || return; b=$ID
+    submit_job 13 "echo c" 10 || return; c=$ID
+    sleep 1
+    run $C status "$a"; expect 13 "A before the crash" "$a DONE 0" 0
+    run $C status "$b"; expect 13 "B before the crash" "$b RUNNING" 0
+    run $C status "$c"; expect 13 "C before the crash" "$c QUEUED" 0
+
+    kill -KILL "$SERVER_PID"
+    wait "$SERVER_PID" 2>/dev/null     # reaps it quietly: no "Killed" line from bash
+    kill -TERM "$WORKER_PID"
+    wait_gone "$WORKER_PID" 2
+    if ! { start_server && start_worker 1; }; then
+        fail 13 "server or worker did not start again after kill -9"
+        return
+    fi
+
+    run $C status "$a"; expect 13 "A after the restart" "$a DONE 0" 0
+    run $C fetch "$a";  expect 13 "fetch A" "a" 0
+    if wait_all_done 30 "sleep 20" "$b" "$c"; then
+        pass 13 "B ran again and C ran: both DONE 0"
+    else
+        fail 13 "B and C not DONE 0 after 30 s: $OUT"
+    fi
+    run $C fetch "$c";  expect 13 "fetch C" "c" 0
+    submit_job 13 "echo d" 10 || return; d=$ID
+    if [[ "$d" != "$a" && "$d" != "$b" && "$d" != "$c" ]]; then
+        pass 13 "new id $d is not $a, $b or $c"
+    else
+        fail 13 "new id $d was already used"
+    fi
+}
 
 echo "check.sh: rows ${ROWS[*]:-1-13}"
 row1
