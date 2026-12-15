@@ -9,6 +9,8 @@
  * The poll loop watches the server, child output and SIGCHLD wakeups.
  * Each slot owns its output buffer and a monotonic deadline.
  */
+/* Request waitpid without BSD wait3/wait4 and their PRIO_MIN/MAX macros. */
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
