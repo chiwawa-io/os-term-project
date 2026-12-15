@@ -43,6 +43,7 @@ struct slot {
     enum kill_reason why;
     char *out;                  /* first OUTPUT_MAX bytes of its output    */
     size_t out_len;
+    size_t capacity;
 };
 
 static struct slot slots[K_MAX];
@@ -273,6 +274,20 @@ static int drain_job(struct slot *slot)
     }
     size_t remaining = OUTPUT_MAX - slot->out_len;
     size_t keep = (size_t)n < remaining ? (size_t)n : remaining;
+    if (!keep)
+        return 0;  /* keep draining the pipe after the output limit */
+    if (slot->out_len + keep > slot->capacity) {
+        size_t capacity = slot->capacity ? slot->capacity * 2 : sizeof chunk;
+        if (capacity > OUTPUT_MAX)
+            capacity = OUTPUT_MAX;
+        char *output = realloc(slot->out, capacity);
+        if (!output) {
+            perror("worker: output buffer");
+            return -1;
+        }
+        slot->out = output;
+        slot->capacity = capacity;
+    }
     memcpy(slot->out + slot->out_len, chunk, keep);
     slot->out_len += keep;
     return 0;
@@ -312,18 +327,12 @@ static int handle_command(char *line, int limit)
     long long started = monotonic_ms();
     if (started < 0)
         return -1;
-    char *output = malloc(OUTPUT_MAX);
-    if (output == NULL)
-        return -1;
     int out_fd;
     pid_t pid = run_job(request.command, &out_fd);
-    if (pid < 0) {
-        free(output);
+    if (pid < 0)
         return -1;
-    }
     *slot = (struct slot){ .used = 1, .pid = pid, .out_fd = out_fd,
-                          .deadline_ms = started + request.timeout * 1000LL,
-                          .out = output };
+                          .deadline_ms = started + request.timeout * 1000LL };
     memcpy(slot->id, request.id, strlen(request.id) + 1);
     return 0;
 }
