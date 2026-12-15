@@ -186,28 +186,12 @@ static void stop_job(struct slot *slot, enum kill_reason why)
         perror("worker: kill job group");
 }
 
-/* Keep SIGTERM responsive even while the server is not reading reports. */
-static int send_report_bytes(int fd, const char *bytes, size_t length)
-{
-    while (length > 0) {
-        if (terminating)
-            return -1;
-        ssize_t sent = send(fd, bytes, length, MSG_DONTWAIT);
-        if (sent > 0) {
-            bytes += sent;
-            length -= (size_t)sent;
-            continue;
-        }
-        if (sent < 0 && errno == EINTR)
-            continue;
-        if (sent == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
-            return -1;
-        struct pollfd writable = { .fd = fd, .events = POLLOUT };
-        if (poll(&writable, 1, 100) < 0 && errno != EINTR)
-            return -1;
-    }
-    return 0;
-}
+/* Only one REPORT can be in flight on the TCP stream. */
+struct report {
+    char header[PROTO_LINE];
+    size_t header_len;
+    size_t sent;                /* across the header and the raw output */
+};
 
 static int format_report(const struct slot *slot, char *header, size_t size)
 {
@@ -230,13 +214,33 @@ static int format_report(const struct slot *slot, char *header, size_t size)
     return length < 0 || (size_t)length >= size ? -1 : length;
 }
 
-static int report_job(int fd, const struct slot *slot)
+/* One nonblocking write per poll cycle leaves other jobs responsive.
+ * Return 1 for a complete frame, 0 for a pending write, -1 on failure. */
+static int flush_report(int fd, const struct slot *slot, struct report *report)
 {
-    char header[PROTO_LINE];
-    int length = format_report(slot, header, sizeof header);
-    if (length < 0 || send_report_bytes(fd, header, (size_t)length) < 0)
+    size_t offset = report->sent;
+    struct iovec parts[2];
+    struct msghdr message = { .msg_iov = parts };
+    if (offset < report->header_len) {
+        parts[message.msg_iovlen++] = (struct iovec){
+            .iov_base = report->header + offset, .iov_len = report->header_len - offset
+        };
+        offset = 0;
+    } else {
+        offset -= report->header_len;
+    }
+    if (offset < slot->out_len) {
+        parts[message.msg_iovlen++] = (struct iovec){
+            .iov_base = slot->out + offset, .iov_len = slot->out_len - offset
+        };
+    }
+    ssize_t n = sendmsg(fd, &message, MSG_DONTWAIT);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+        return 0;
+    if (n <= 0)
         return -1;
-    return send_report_bytes(fd, slot->out, slot->out_len);
+    report->sent += (size_t)n;
+    return report->sent == report->header_len + slot->out_len;
 }
 
 static int drain_job(struct slot *slot)
@@ -311,6 +315,9 @@ static int worker_loop(int fd, int limit)
 {
     char line[PROTO_LINE];
     size_t length = 0;
+    struct report report;
+    int writing = -1;
+    int next = 0;
     while (!terminating) {
         long long now = monotonic_ms();
         if (now < 0)
@@ -320,7 +327,9 @@ static int worker_loop(int fd, int limit)
             { .fd = fd, .events = POLLIN },
             { .fd = child_events[0], .events = POLLIN }
         };
-        for (int i = 0; i < limit; ++i) {
+        /* Rotate the first candidate so a busy slot cannot starve another. */
+        for (int j = 0; j < limit; ++j) {
+            int i = (next + j) % limit;
             struct slot *slot = &slots[i];
             watched[i + 2] = (struct pollfd){ .fd = -1, .events = POLLIN };
             if (!slot->used)
@@ -328,11 +337,14 @@ static int worker_loop(int fd, int limit)
             if (reap_job(slot) < 0)
                 return -1;
             if (finished(slot)) {
-                int result = report_job(fd, slot);
-                free(slot->out);
-                slot->used = 0;
-                if (result < 0)
-                    return -1;
+                if (writing < 0) {
+                    int n = format_report(slot, report.header, sizeof report.header);
+                    if (n < 0)
+                        return -1;
+                    report.header_len = (size_t)n;
+                    report.sent = 0;
+                    writing = i;
+                }
                 continue;
             }
             watched[i + 2].fd = slot->out_fd;
@@ -345,6 +357,8 @@ static int worker_loop(int fd, int limit)
             }
         }
 
+        if (writing >= 0)
+            watched[0].events |= POLLOUT;
         if (poll(watched, limit + 2, timeout) < 0) {
             if (errno == EINTR)
                 continue;
@@ -360,7 +374,18 @@ static int worker_loop(int fd, int limit)
             if (watched[i + 2].revents && drain_job(&slots[i]) < 0)
                 return -1;
         }
-        if (watched[0].revents) {
+        if (watched[0].revents & POLLOUT) {
+            int sent = flush_report(fd, &slots[writing], &report);
+            if (sent < 0)
+                return -1;
+            if (sent) {
+                free(slots[writing].out);
+                slots[writing].used = 0;
+                next = (writing + 1) % limit;
+                writing = -1;
+            }
+        }
+        if (watched[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
             /* Keep partial protocol lines from blocking job deadlines. */
             char input[PROTO_LINE];
             ssize_t n = recv(fd, input, sizeof input, MSG_DONTWAIT);
@@ -389,26 +414,19 @@ static int worker_loop(int fd, int limit)
             }
         }
     }
-    return 1;
+    /* Do not append a new header after a partial frame. */
+    return writing >= 0 && report.sent > 0 ? -1 : 1;
 }
 
 /* During shutdown a slow or disconnected server must never delay exit. */
 static int report_termination(int fd, const struct slot *slot)
 {
-    char header[PROTO_LINE];
-    int length = format_report(slot, header, sizeof header);
+    struct report report = {0};
+    int length = format_report(slot, report.header, sizeof report.header);
     if (length < 0)
         return -1;
-    struct iovec parts[] = {
-        { .iov_base = header, .iov_len = (size_t)length },
-        { .iov_base = slot->out, .iov_len = slot->out_len }
-    };
-    struct msghdr message = { .msg_iov = parts, .msg_iovlen = 2 };
-    ssize_t sent;
-    do {
-        sent = sendmsg(fd, &message, MSG_DONTWAIT);
-    } while (sent < 0 && errno == EINTR);
-    return sent >= 0 && (size_t)sent == (size_t)length + slot->out_len ? 0 : -1;
+    report.header_len = (size_t)length;
+    return flush_report(fd, slot, &report) == 1 ? 0 : -1;
 }
 
 static void cleanup_jobs(int report_fd, int limit)
