@@ -139,8 +139,22 @@ static void child_changed(int signo)
     if (signo == SIGTERM)
         terminating = 1;
     /* A full pipe already contains a wakeup. */
-    (void)write(child_events[1], &byte, 1);
+    while (write(child_events[1], &byte, 1) < 0 && errno == EINTR)
+        continue;
     errno = saved;
+}
+
+static int drain_events(void)
+{
+    char pending[128];
+    for (;;) {
+        ssize_t n = read(child_events[0], pending, sizeof pending);
+        if (n > 0 || (n < 0 && errno == EINTR))
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return 0;
+        return -1;
+    }
 }
 
 static long long monotonic_ms(void)
@@ -379,10 +393,8 @@ static int worker_loop(int fd, int limit)
         }
         if (terminating && !shutdown_deadline)
             continue;
-        if (watched[1].revents & POLLIN) {
-            char pending[128];
-            (void)read(child_events[0], pending, sizeof pending);
-        }
+        if (watched[1].revents && drain_events() < 0)
+            return -1;
         for (int i = 0; i < limit; ++i) {
             if (watched[i + 2].revents && drain_job(&slots[i]) < 0)
                 return -1;
@@ -450,7 +462,14 @@ static void cleanup_jobs(int limit)
                 fprintf(stderr, "worker: job %s still exiting at shutdown\n", slot->id);
                 break;
             }
-            (void)poll(NULL, 0, 10);
+            struct pollfd events = { .fd = child_events[0], .events = POLLIN };
+            int ready = poll(&events, 1, (int)(shutdown_deadline - now));
+            if (ready < 0 && errno != EINTR) {
+                perror("worker: poll on shutdown");
+                break;
+            }
+            if (ready > 0 && drain_events() < 0)
+                break;
         }
         free(slot->out);
     }
@@ -460,10 +479,12 @@ static int open_child_events(void)
 {
     struct sigaction action = { .sa_handler = child_changed, .sa_flags = SA_NOCLDSTOP };
     sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, SIGCHLD);
+    sigaddset(&action.sa_mask, SIGTERM);
     if (pipe(child_events) < 0)
         return -1;
     if (set_cloexec(child_events[0]) == 0 && set_cloexec(child_events[1]) == 0 &&
-        nonblocking(child_events[1]) == 0 &&
+        nonblocking(child_events[0]) == 0 && nonblocking(child_events[1]) == 0 &&
         sigaction(SIGTERM, &action, NULL) == 0 &&
         sigaction(SIGCHLD, &action, NULL) == 0)
         return 0;
