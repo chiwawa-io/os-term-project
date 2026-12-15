@@ -128,6 +128,9 @@ static pid_t run_job(const char *command, int *out_fd)
 
 static int child_events[2];
 static volatile sig_atomic_t terminating;
+/* Leave time for final cleanup inside the two-second SIGTERM limit. */
+enum { SHUTDOWN_MS = 1500 };
+static long long shutdown_deadline;
 
 static void child_changed(int signo)
 {
@@ -315,14 +318,19 @@ static int worker_loop(int fd, int limit)
 {
     char line[PROTO_LINE];
     size_t length = 0;
-    struct report report;
+    struct report report = {0};
     int writing = -1;
     int next = 0;
-    while (!terminating) {
+    for (;;) {
         long long now = monotonic_ms();
         if (now < 0)
             return -1;
-        int timeout = -1;
+        if (terminating && !shutdown_deadline)
+            shutdown_deadline = now + SHUTDOWN_MS;
+        if (shutdown_deadline && now >= shutdown_deadline)
+            return 1;
+        int timeout = shutdown_deadline ? (int)(shutdown_deadline - now) : -1;
+        int active = 0;
         struct pollfd watched[K_MAX + 2] = {
             { .fd = fd, .events = POLLIN },
             { .fd = child_events[0], .events = POLLIN }
@@ -334,6 +342,7 @@ static int worker_loop(int fd, int limit)
             watched[i + 2] = (struct pollfd){ .fd = -1, .events = POLLIN };
             if (!slot->used)
                 continue;
+            ++active;
             if (reap_job(slot) < 0)
                 return -1;
             if (finished(slot)) {
@@ -348,7 +357,9 @@ static int worker_loop(int fd, int limit)
                 continue;
             }
             watched[i + 2].fd = slot->out_fd;
-            if (slot->why == WHY_NONE) {
+            if (shutdown_deadline)
+                stop_job(slot, WHY_TERM);
+            else if (slot->why == WHY_NONE) {
                 long long remaining = slot->deadline_ms - now;
                 if (remaining <= 0)
                     stop_job(slot, WHY_TIMEOUT);
@@ -357,6 +368,8 @@ static int worker_loop(int fd, int limit)
             }
         }
 
+        if (shutdown_deadline && !active)
+            return 1;
         if (writing >= 0)
             watched[0].events |= POLLOUT;
         if (poll(watched, limit + 2, timeout) < 0) {
@@ -364,8 +377,8 @@ static int worker_loop(int fd, int limit)
                 continue;
             return -1;
         }
-        if (terminating)
-            break;
+        if (terminating && !shutdown_deadline)
+            continue;
         if (watched[1].revents & POLLIN) {
             char pending[128];
             (void)read(child_events[0], pending, sizeof pending);
@@ -414,28 +427,17 @@ static int worker_loop(int fd, int limit)
             }
         }
     }
-    /* Do not append a new header after a partial frame. */
-    return writing >= 0 && report.sent > 0 ? -1 : 1;
 }
 
-/* During shutdown a slow or disconnected server must never delay exit. */
-static int report_termination(int fd, const struct slot *slot)
-{
-    struct report report = {0};
-    int length = format_report(slot, report.header, sizeof report.header);
-    if (length < 0)
-        return -1;
-    report.header_len = (size_t)length;
-    return flush_report(fd, slot, &report) == 1 ? 0 : -1;
-}
-
-static void cleanup_jobs(int report_fd, int limit)
+/* On EOF or failure no more reports are possible. Kill all groups first. */
+static void cleanup_jobs(int limit)
 {
     for (int i = 0; i < limit; ++i) {
         if (slots[i].used)
             stop_job(&slots[i], WHY_TERM);
     }
-    long long deadline = monotonic_ms() + 1500;
+    if (!shutdown_deadline)
+        shutdown_deadline = monotonic_ms() + SHUTDOWN_MS;
     for (int i = 0; i < limit; ++i) {
         struct slot *slot = &slots[i];
         if (!slot->used)
@@ -444,15 +446,12 @@ static void cleanup_jobs(int report_fd, int limit)
             close(slot->out_fd);
         while (reap_job(slot) == 0 && !slot->reaped) {
             long long now = monotonic_ms();
-            if (now < 0 || now >= deadline) {
+            if (now < 0 || now >= shutdown_deadline) {
                 fprintf(stderr, "worker: job %s still exiting at shutdown\n", slot->id);
                 break;
             }
             (void)poll(NULL, 0, 10);
         }
-        /* Stop after a short write so later headers cannot corrupt the frame. */
-        if (report_fd >= 0 && report_termination(report_fd, slot) < 0)
-            report_fd = -1;
         free(slot->out);
     }
 }
@@ -538,7 +537,7 @@ int main(int argc, char *argv[])
         printf("worker: server closed the connection\n");
     if (result > 0)
         printf("worker: shutting down on SIGTERM\n");
-    cleanup_jobs(result > 0 ? fd : -1, (int)k);
+    cleanup_jobs((int)k);
     close_child_events();
     close(fd);
     return result < 0 && !terminating ? 1 : 0;
