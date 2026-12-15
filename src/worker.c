@@ -98,6 +98,12 @@ static pid_t run_job(const char *command, int *out_fd)
     }
     if (pid == 0) {
         close(output[0]);
+        /* RUN only carries a command. Jobs must not read the worker's terminal. */
+        int input = open("/dev/null", O_RDONLY);
+        if (input < 0 || dup2(input, STDIN_FILENO) < 0)
+            _exit(127);
+        if (input != STDIN_FILENO)
+            close(input);
         if (setpgid(0, 0) < 0 || signal(SIGPIPE, SIG_DFL) == SIG_ERR ||
             dup2(output[1], STDOUT_FILENO) < 0 ||
             dup2(output[1], STDERR_FILENO) < 0)
@@ -472,6 +478,11 @@ int main(int argc, char *argv[])
     fd = net_connect(argv[1], (int)port);
     if (fd < 0) {
         fprintf(stderr, "worker: cannot connect to %s:%s\n", argv[1], argv[2]);
+        return 1;
+    }
+    if (set_cloexec(fd) < 0) {
+        perror("worker: close-on-exec socket");
+        close(fd);
         return 1;
     }
     if (open_child_events() < 0) {
