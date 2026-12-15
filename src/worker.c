@@ -474,18 +474,19 @@ int main(int argc, char *argv[])
         fprintf(stderr, "worker: cannot connect to %s:%s\n", argv[1], argv[2]);
         return 1;
     }
-    if (send_line(fd, MSG_HELLO " %ld", k) != 0) {
-        perror("worker: hello");
-        close(fd);
-        return 1;
-    }
-    printf("worker: connected to %s:%s, K=%ld\n", argv[1], argv[2], k);
-
     if (open_child_events() < 0) {
         perror("worker: child notifications");
         close(fd);
         return 1;
     }
+
+    if (send_line(fd, MSG_HELLO " %ld", k) != 0) {
+        perror("worker: hello");
+        close_child_events();
+        close(fd);
+        return 1;
+    }
+    printf("worker: connected to %s:%s, K=%ld\n", argv[1], argv[2], k);
 
     int result = worker_loop(fd, (int)k);
     if (result == 0)
