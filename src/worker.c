@@ -63,6 +63,8 @@ static int parse_run(char *fields, struct run_request *request)
     if (command == NULL || command == timeout || command[1] == '\0')
         return -1;
     *command++ = '\0';
+    if (strlen(command) > CMD_MAX)
+        return -1;
     if (strspn(timeout, "0123456789") != strlen(timeout) ||
         parse_long(timeout, 1, TIMEOUT_MAX, &request->timeout) != 0)
         return -1;
