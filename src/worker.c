@@ -36,6 +36,8 @@ struct slot {
     pid_t pid;                  /* also its process group id              */
     int out_fd;                 /* read end of its pipe, -1 after EOF      */
     long long deadline_ms;      /* CLOCK_MONOTONIC                         */
+    int reaped;
+    int status;                 /* valid after waitpid, even before EOF    */
     enum kill_reason why;
     char *out;                  /* first OUTPUT_MAX bytes of its output    */
     size_t out_len;
@@ -148,6 +150,28 @@ static int nonblocking(int fd)
 {
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+/* A background process can keep stdout open after its shell exits. */
+static int reap_job(struct slot *slot)
+{
+    if (!slot->reaped) {
+        pid_t done;
+        do {
+            done = waitpid(slot->pid, &slot->status, WNOHANG);
+        } while (done < 0 && errno == EINTR);
+        if (done < 0) {
+            perror("worker: waitpid");
+            return -1;
+        }
+        slot->reaped = done > 0;
+    }
+    return 0;
+}
+
+static int finished(const struct slot *slot)
+{
+    return slot->reaped && slot->out_fd < 0;
 }
 
 static void stop_job(struct slot *slot, enum kill_reason why)
@@ -292,23 +316,15 @@ static int worker_loop(int fd, int limit)
             watched[i + 2] = (struct pollfd){ .fd = -1, .events = POLLIN };
             if (!slot->used)
                 continue;
-            if (slot->out_fd < 0) {
-                int status;
-                pid_t done = waitpid(slot->pid, &status, WNOHANG);
-                if (done < 0 && errno == EINTR) {
-                    timeout = 0;
-                    continue;
-                }
-                if (done < 0)
+            if (reap_job(slot) < 0)
+                return -1;
+            if (finished(slot)) {
+                int result = report_job(fd, slot, slot->status);
+                free(slot->out);
+                slot->used = 0;
+                if (result < 0)
                     return -1;
-                if (done > 0) {
-                    int result = report_job(fd, slot, status);
-                    free(slot->out);
-                    slot->used = 0;
-                    if (result < 0)
-                        return -1;
-                    continue;
-                }
+                continue;
             }
             watched[i + 2].fd = slot->out_fd;
             if (slot->why == WHY_NONE) {
@@ -401,21 +417,14 @@ static void cleanup_jobs(int report_fd, int limit)
             continue;
         if (slot->out_fd >= 0)
             close(slot->out_fd);
-        pid_t done;
-        for (;;) {
-            done = waitpid(slot->pid, NULL, WNOHANG);
-            if (done > 0 || (done < 0 && errno != EINTR))
-                break;
+        while (reap_job(slot) == 0 && !slot->reaped) {
             long long now = monotonic_ms();
-            if (now < 0 || now >= deadline)
+            if (now < 0 || now >= deadline) {
+                fprintf(stderr, "worker: job %s still exiting at shutdown\n", slot->id);
                 break;
-            if (done == 0)
-                (void)poll(NULL, 0, 10);
+            }
+            (void)poll(NULL, 0, 10);
         }
-        if (done < 0)
-            perror("worker: waitpid on shutdown");
-        else if (done == 0)
-            fprintf(stderr, "worker: job %s still exiting at shutdown\n", slot->id);
         /* Stop after a short write so later headers cannot corrupt the frame. */
         if (report_fd >= 0 && report_termination(report_fd, slot) < 0)
             report_fd = -1;
