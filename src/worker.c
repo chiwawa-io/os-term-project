@@ -176,6 +176,9 @@ static int finished(const struct slot *slot)
 
 static void stop_job(struct slot *slot, enum kill_reason why)
 {
+    /* A later KILL or SIGTERM must not change an earlier result. */
+    if (slot->why != WHY_NONE || finished(slot))
+        return;
     slot->why = why;
     if (kill(-slot->pid, SIGKILL) < 0 && errno != ESRCH)
         perror("worker: kill job group");
@@ -204,29 +207,34 @@ static int send_report_bytes(int fd, const char *bytes, size_t length)
     return 0;
 }
 
-static int report_job(int fd, const struct slot *slot, int status)
+static int format_report(const struct slot *slot, char *header, size_t size)
 {
     const char *id = slot->id;
-    size_t length = slot->out_len;
-    char header[PROTO_LINE];
-    int result;
+    size_t n = slot->out_len;
+    int status = slot->status;
+    int length;
     if (slot->why == WHY_TIMEOUT)
-        result = snprintf(header, sizeof header, MSG_REPORT " %s %zu " ST_KILLED_TIMEOUT "\n", id, length);
+        length = snprintf(header, size, MSG_REPORT " %s %zu " ST_KILLED_TIMEOUT "\n", id, n);
     else if (slot->why == WHY_CANCEL)
-        result = snprintf(header, sizeof header, MSG_REPORT " %s %zu " ST_CANCELLED "\n", id, length);
+        length = snprintf(header, size, MSG_REPORT " %s %zu " ST_CANCELLED "\n", id, n);
+    else if (slot->why == WHY_TERM || WIFSIGNALED(status))
+        length = snprintf(header, size, MSG_REPORT " %s %zu " ST_KILLED_SIGNAL " %d\n",
+                          id, n, slot->why == WHY_TERM ? SIGKILL : WTERMSIG(status));
     else if (WIFEXITED(status))
-        result = snprintf(header, sizeof header, MSG_REPORT " %s %zu " ST_DONE " %d\n",
-                           id, length, WEXITSTATUS(status));
-    else if (WIFSIGNALED(status))
-        result = snprintf(header, sizeof header, MSG_REPORT " %s %zu " ST_KILLED_SIGNAL " %d\n",
-                           id, length, WTERMSIG(status));
+        length = snprintf(header, size, MSG_REPORT " %s %zu " ST_DONE " %d\n",
+                          id, n, WEXITSTATUS(status));
     else
         return -1;
+    return length < 0 || (size_t)length >= size ? -1 : length;
+}
 
-    if (result < 0 || (size_t)result >= sizeof header ||
-        send_report_bytes(fd, header, (size_t)result) < 0)
+static int report_job(int fd, const struct slot *slot)
+{
+    char header[PROTO_LINE];
+    int length = format_report(slot, header, sizeof header);
+    if (length < 0 || send_report_bytes(fd, header, (size_t)length) < 0)
         return -1;
-    return send_report_bytes(fd, slot->out, length);
+    return send_report_bytes(fd, slot->out, slot->out_len);
 }
 
 static int drain_job(struct slot *slot)
@@ -257,8 +265,7 @@ static int handle_command(char *line, int limit)
             return -1;
         for (int i = 0; i < limit; ++i) {
             if (slots[i].used && strcmp(slots[i].id, id) == 0) {
-                if (slots[i].why == WHY_NONE)
-                    stop_job(&slots[i], WHY_CANCEL);
+                stop_job(&slots[i], WHY_CANCEL);
                 break;
             }
         }
@@ -319,7 +326,7 @@ static int worker_loop(int fd, int limit)
             if (reap_job(slot) < 0)
                 return -1;
             if (finished(slot)) {
-                int result = report_job(fd, slot, slot->status);
+                int result = report_job(fd, slot);
                 free(slot->out);
                 slot->used = 0;
                 if (result < 0)
@@ -387,10 +394,8 @@ static int worker_loop(int fd, int limit)
 static int report_termination(int fd, const struct slot *slot)
 {
     char header[PROTO_LINE];
-    int length = snprintf(header, sizeof header,
-                          MSG_REPORT " %s %zu " ST_KILLED_SIGNAL " %d\n",
-                          slot->id, slot->out_len, SIGKILL);
-    if (length < 0 || (size_t)length >= sizeof header)
+    int length = format_report(slot, header, sizeof header);
+    if (length < 0)
         return -1;
     struct iovec parts[] = {
         { .iov_base = header, .iov_len = (size_t)length },
