@@ -4,8 +4,8 @@
 #ifndef COMMON_H
 #define COMMON_H
 
-/* TODO: our team number. Job ids are "T<TEAM_NUMBER>-<n>". */
-#define TEAM_NUMBER 0
+/* Our team number. Job ids are "T<TEAM_NUMBER>-<n>". */
+#define TEAM_NUMBER 12
 
 /* ---- limits ---------------------------------------------------------- */
 #define PROTO_LINE   4096            /* one protocol line, with its '\n'     */
