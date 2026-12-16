@@ -2,7 +2,7 @@
 
 Inha University in Tashkent, Fall 2026.
 
-**Team number:** TODO
+**Team number:** 12
 **Team leader:** TODO
 
 | Component | Owner |
