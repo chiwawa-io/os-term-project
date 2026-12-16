@@ -9,8 +9,7 @@
 #
 # Each row prints PASS / FAIL / TODO. Logs: tests/logs/.
 #
-# Status: the shared helpers and rows 1-5 and 9 are written.
-# TODO(testing owner): rows 6-8 and 10-13.
+# Status: the shared helpers and all rows 1-13 are written.
 
 set -u
 # jobs inherit this: on a Russian Ubuntu row 3 would not see 'No such file'
@@ -21,6 +20,7 @@ PORT=5000
 C="./client 127.0.0.1 $PORT"
 LOGS=tests/logs
 CLIENT_LIMIT=5
+START_LIMIT=5
 mkdir -p "$LOGS"
 
 PASS=0 FAIL=0 TODO=0
@@ -73,6 +73,29 @@ wait_status() {
     done
 }
 
+all_done() {
+    local id
+    for id in "$@"; do
+        run $C status "$id"
+        [[ "$OUT" == "$id DONE 0" ]] || return 1
+    done
+}
+
+# wait until every job is DONE 0; sets MAX, the most copies of the command that
+# were seen running at the same moment
+wait_all_done() {
+    local seconds=$1 cmdline=$2 n
+    local end=$(($(now_ms) + seconds * 1000))
+    shift 2
+    MAX=0
+    until all_done "$@"; do
+        [[ $(now_ms) -ge $end ]] && return 1
+        n=$(pgrep -xfc -- "$cmdline")
+        [[ $n -gt $MAX ]] && MAX=$n
+        sleep 0.5
+    done
+}
+
 # -x -f: the whole command line must match, so that this script and the job's
 # own "sh -c ..." are not counted.
 # It retries for 2 s because the server answers CANCELLED before the worker has
@@ -94,15 +117,47 @@ expect_processes() {
 
 count_fds() { ls "/proc/$1/fd" | wc -l; }
 
+wait_gone() {
+    local pid=$1 seconds=$2
+    local end=$(($(now_ms) + seconds * 1000))
+    while ps -o stat= -p "$pid" | grep -qv '^Z'; do
+        [[ $(now_ms) -ge $end ]] && return 1
+        sleep 0.1
+    done
+}
+
+# a dead process has no zombies and no open files: that must not count as a pass
+expect_alive() {
+    local row=$1 name=$2 pid=$3
+    kill -0 "$pid" 2>/dev/null && return 0
+    fail "$row" "$name (pid $pid) is not running, so nothing was checked"
+    return 1
+}
+
+# not a fixed sleep: a server that replays a long journal from a Windows disk
+# (/mnt/c in WSL) needs more than a second before it listens (tests/BUGS.md, 3)
+wait_new_line() {
+    local file=$1 pattern=$2 before=$3
+    local end=$(($(now_ms) + START_LIMIT * 1000))
+    until [[ $(grep -c -- "$pattern" "$file") -gt $before ]]; do
+        [[ $(now_ms) -ge $end ]] && return 1
+        sleep 0.1
+    done
+}
+
 start_server() {
+    local line="^server: listening on port $PORT" before
+    before=$(grep -c -- "$line" "$LOGS/server.log")
     ./server $PORT >>"$LOGS/server.log" 2>&1 &
     SERVER_PID=$!
-    sleep 0.5
+    wait_new_line "$LOGS/server.log" "$line" "$before"
 }
 start_worker() {   # start_worker <K>
+    local line="^worker: connected to 127.0.0.1:$PORT, K=$1" before
+    before=$(grep -c -- "$line" "$LOGS/worker.log")
     ./worker 127.0.0.1 $PORT "$1" >>"$LOGS/worker.log" 2>&1 &
     WORKER_PID=$!
-    sleep 0.5
+    wait_new_line "$LOGS/worker.log" "$line" "$before"
 }
 
 cleanup() {
@@ -188,9 +243,63 @@ row5() {
     run $C status "$ID"; expect 5 "status after the cancel" "$ID CANCELLED" 0
 }
 
-row6()  { todo 6  "K=1, three 'sleep 3': pgrep -xfc 'sleep 3' never > 1; all DONE 0 within 12 s"; }
-row7()  { todo 7  "8 clients at once submit 'sleep 2' 10: 8 ids within 2 s, all DONE 0 within 25 s"; }
-row8()  { todo 8  "nc 127.0.0.1 5000 stays silent; submit 'echo x' 10 still gets an id within 2 s"; }
+# ---- row 6: K=1 runs one job at a time ----------------------------------
+row6() {
+    local ids=() _
+    for _ in 1 2 3; do
+        submit_job 6 "sleep 3" 10 || return
+        ids+=("$ID")
+    done
+    if wait_all_done 12 "sleep 3" "${ids[@]}"; then
+        pass 6 "three jobs DONE 0 within 12 s"
+    else
+        fail 6 "not all DONE 0 after 12 s: $OUT"
+    fi
+    if [[ $MAX -eq 1 ]]; then
+        pass 6 "never more than one 'sleep 3' at once"
+    else
+        fail 6 "'sleep 3' running at once: $MAX, want 1"
+    fi
+}
+
+# ---- row 7: eight clients at once ---------------------------------------
+row7() {
+    local pids=() ids=() i
+    for i in {1..8}; do
+        timeout 2 $C submit "sleep 2" 10 >"$LOGS/row7.$i" 2>&1 &
+        pids+=($!)
+    done
+    # by pid: a bare wait would also wait for the server and the worker
+    wait "${pids[@]}"
+    mapfile -t ids < <(cat "$LOGS"/row7.{1..8} | grep -xE 'T[0-9]+-[0-9]+' | sort -u)
+    if [[ ${#ids[@]} -ne 8 ]]; then
+        fail 7 "different ids within 2 s: ${#ids[@]}, want 8 (see $LOGS/row7.*)"
+        return
+    fi
+    pass 7 "8 clients at once got 8 different ids within 2 s"
+    if wait_all_done 25 "sleep 2" "${ids[@]}"; then
+        pass 7 "8 jobs DONE 0 within 25 s"
+    else
+        fail 7 "not all DONE 0 after 25 s: $OUT"
+    fi
+}
+
+# ---- row 8: a silent client does not block the others -------------------
+row8() {
+    local nc_pid
+    nc 127.0.0.1 $PORT </dev/null >/dev/null 2>&1 &
+    nc_pid=$!
+    sleep 0.5
+    if CLIENT_LIMIT=2 submit_job 8 "echo x" 10; then
+        if kill -0 "$nc_pid" 2>/dev/null; then
+            pass 8 "id within 2 s while nc is silent"
+        else
+            fail 8 "nc did not stay connected, so nothing was tested"
+        fi
+    fi
+    kill "$nc_pid" 2>/dev/null
+    wait "$nc_pid" 2>/dev/null
+}
 
 # ---- row 9: unknown id ----------------------------------------------------
 row9() {
@@ -198,10 +307,138 @@ row9() {
     expect 9 "unknown id" "T12-99999 UNKNOWN" 2
 }
 
-row10() { todo 10 "ps -o pid,ppid,stat,comm --ppid <worker pid>: no Z"; }
-row11() { todo 11 "ls /proc/<pid>/fd | wc -l same before/after 100 'echo hi' (server and worker)"; }
-row12() { todo 12 "kill -TERM worker mid 'sleep 30' -> KILLED SIGNAL 9; server TERM; restart at once"; }
-row13() { todo 13 "kill -9 server with A done, B running, C queued; restart; nothing lost, ids continue"; }
+# ---- row 10: no zombies under the worker --------------------------------
+row10() {
+    local ids=() _ zombies
+    expect_alive 10 worker "$WORKER_PID" || return
+    for _ in 1 2 3; do
+        submit_job 10 "echo z" 10 || return
+        ids+=("$ID")
+    done
+    if ! wait_all_done 5 "echo z" "${ids[@]}"; then
+        fail 10 "jobs not DONE 0 after 5 s: $OUT"
+        return
+    fi
+    zombies=$(ps -o pid,ppid,stat,comm --ppid "$WORKER_PID" | awk 'NR > 1 && $3 ~ /^Z/')
+    if [[ -z "$zombies" ]]; then
+        pass 10 "no zombie children of the worker"
+    else
+        fail 10 "zombie children of the worker: $zombies"
+    fi
+}
+
+# ---- row 11: no file descriptor leaks over 100 jobs ---------------------
+row11() {
+    local ids=() _ s0 w0 s1 w1
+    expect_alive 11 server "$SERVER_PID" && expect_alive 11 worker "$WORKER_PID" || return
+    s0=$(count_fds "$SERVER_PID"); w0=$(count_fds "$WORKER_PID")
+    for _ in {1..100}; do
+        submit_job 11 "echo hi" 10 || return
+        ids+=("$ID")
+    done
+    if ! wait_all_done 60 "echo hi" "${ids[@]}"; then
+        fail 11 "100 jobs not DONE 0 after 60 s: $OUT"
+        return
+    fi
+    # the server closes a client's socket only after the answer has been sent
+    sleep 0.5
+    s1=$(count_fds "$SERVER_PID"); w1=$(count_fds "$WORKER_PID")
+    if [[ $s0 -eq $s1 ]]; then
+        pass 11 "server fds: $s0 before, $s1 after 100 jobs"
+    else
+        fail 11 "server fds: $s0 before, $s1 after 100 jobs"
+    fi
+    if [[ $w0 -eq $w1 ]]; then
+        pass 11 "worker fds: $w0 before, $w1 after 100 jobs"
+    else
+        fail 11 "worker fds: $w0 before, $w1 after 100 jobs"
+    fi
+}
+
+# ---- row 12: SIGTERM stops the worker and the server cleanly -------------
+row12() {
+    expect_alive 12 worker "$WORKER_PID" || return
+    submit_job 12 "sleep 30" 60 || return
+    sleep 1
+    run $C status "$ID"; expect 12 "status before the TERM" "$ID RUNNING" 0
+    expect_processes 12 "sleep 30" 1
+
+    kill -TERM "$WORKER_PID"
+    if wait_gone "$WORKER_PID" 2; then
+        pass 12 "worker exited within 2 s of TERM"
+    else
+        fail 12 "worker still running 2 s after TERM"
+        kill -KILL "$WORKER_PID"
+    fi
+    wait_status "$ID" "KILLED SIGNAL 9" 2
+    expect 12 "status after the worker's TERM" "$ID KILLED SIGNAL 9" 0
+    # back in the queue, it would hold the next worker's only slot for 30 s
+    [[ "$OUT" == "$ID KILLED SIGNAL 9" ]] || run $C cancel "$ID"
+    expect_processes 12 "sleep 30" 0
+
+    kill -TERM "$SERVER_PID"
+    if wait_gone "$SERVER_PID" 2; then
+        pass 12 "server exited within 2 s of TERM"
+    else
+        fail 12 "server still running 2 s after TERM"
+        kill -KILL "$SERVER_PID"
+    fi
+    if start_server && kill -0 "$SERVER_PID" 2>/dev/null; then
+        pass 12 "./server $PORT started again at once"
+    else
+        fail 12 "./server $PORT did not start again (see $LOGS/server.log)"
+    fi
+    start_worker 1
+}
+
+# ---- row 13: kill -9 the server, restart, nothing is lost ---------------
+# The task list gives B as 'sleep 20' with timeout 20 and wants A, B, C DONE 0
+# 12 s after the restart. That cannot pass: B starts again from zero after the
+# restart, and a 20 s job with a 20 s timeout races its own kill. So B gets
+# timeout 30 and the jobs get 30 s; fix both when the assignment text is known.
+row13() {
+    local a b c d
+    kill -TERM "$WORKER_PID" "$SERVER_PID" 2>/dev/null
+    wait_gone "$WORKER_PID" 2; wait_gone "$SERVER_PID" 2
+    rm -rf jobs.log out
+    if ! { start_server && start_worker 1; }; then
+        fail 13 "server or worker did not start on an empty journal"
+        return
+    fi
+
+    submit_job 13 "echo a" 10 || return; a=$ID
+    sleep 2
+    submit_job 13 "sleep 20" 30 || return; b=$ID
+    submit_job 13 "echo c" 10 || return; c=$ID
+    sleep 1
+    run $C status "$a"; expect 13 "A before the crash" "$a DONE 0" 0
+    run $C status "$b"; expect 13 "B before the crash" "$b RUNNING" 0
+    run $C status "$c"; expect 13 "C before the crash" "$c QUEUED" 0
+
+    kill -KILL "$SERVER_PID"
+    wait "$SERVER_PID" 2>/dev/null     # reaps it quietly: no "Killed" line from bash
+    kill -TERM "$WORKER_PID"
+    wait_gone "$WORKER_PID" 2
+    if ! { start_server && start_worker 1; }; then
+        fail 13 "server or worker did not start again after kill -9"
+        return
+    fi
+
+    run $C status "$a"; expect 13 "A after the restart" "$a DONE 0" 0
+    run $C fetch "$a";  expect 13 "fetch A" "a" 0
+    if wait_all_done 30 "sleep 20" "$b" "$c"; then
+        pass 13 "B ran again and C ran: both DONE 0"
+    else
+        fail 13 "B and C not DONE 0 after 30 s: $OUT"
+    fi
+    run $C fetch "$c";  expect 13 "fetch C" "c" 0
+    submit_job 13 "echo d" 10 || return; d=$ID
+    if [[ "$d" != "$a" && "$d" != "$b" && "$d" != "$c" ]]; then
+        pass 13 "new id $d is not $a, $b or $c"
+    else
+        fail 13 "new id $d was already used"
+    fi
+}
 
 echo "check.sh: rows ${ROWS[*]:-1-13}"
 row1
