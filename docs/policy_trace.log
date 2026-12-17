@@ -1,0 +1,112 @@
+server: replayed 0 lines (0 skipped): 0 jobs, 0 requeued
+server: listening on port 5000
+server: connection
+server: worker 0 connected, K=1
+server: connection
+server: T12-1 QUEUED (timeout 30, prio 0) sleep 4
+server: dispatch T12-1 prio=0 eff=0 waited=0s
+server: T12-1 RUNNING
+server: T12-1 sent to worker 0 (1/1 busy)
+server: connection
+server: T12-2 QUEUED (timeout 30, prio 0) echo old-prio-0
+server: connection
+server: T12-3 QUEUED (timeout 30, prio 5) echo old-prio-5
+server: connection
+server: T12-4 QUEUED (timeout 30, prio 9) sleep 4
+server: connection
+server: T12-5 QUEUED (timeout 30, prio 9) sleep 4
+server: connection
+server: T12-6 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-4 prio=9 eff=9 waited=4s
+server: T12-4 RUNNING
+server: T12-4 sent to worker 0 (1/1 busy)
+server: T12-1 DONE 0
+server: connection
+server: T12-7 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-5 prio=9 eff=9 waited=8s
+server: T12-5 RUNNING
+server: T12-5 sent to worker 0 (1/1 busy)
+server: T12-4 DONE 0
+server: connection
+server: T12-8 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-6 prio=9 eff=9 waited=8s
+server: T12-6 RUNNING
+server: T12-6 sent to worker 0 (1/1 busy)
+server: T12-5 DONE 0
+server: connection
+server: T12-9 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-7 prio=9 eff=9 waited=8s
+server: T12-7 RUNNING
+server: T12-7 sent to worker 0 (1/1 busy)
+server: T12-6 DONE 0
+server: connection
+server: T12-10 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-3 prio=5 eff=9 waited=20s
+server: T12-3 RUNNING
+server: T12-3 sent to worker 0 (1/1 busy)
+server: T12-7 DONE 0
+server: T12-3 DONE 0
+server: dispatch T12-8 prio=9 eff=9 waited=8s
+server: T12-8 RUNNING
+server: T12-8 sent to worker 0 (1/1 busy)
+server: connection
+server: T12-11 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-9 prio=9 eff=9 waited=8s
+server: T12-9 RUNNING
+server: T12-9 sent to worker 0 (1/1 busy)
+server: T12-8 DONE 0
+server: connection
+server: T12-12 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-10 prio=9 eff=9 waited=8s
+server: T12-10 RUNNING
+server: T12-10 sent to worker 0 (1/1 busy)
+server: T12-9 DONE 0
+server: connection
+server: T12-13 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-11 prio=9 eff=9 waited=8s
+server: T12-11 RUNNING
+server: T12-11 sent to worker 0 (1/1 busy)
+server: T12-10 DONE 0
+server: connection
+server: T12-14 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-12 prio=9 eff=9 waited=8s
+server: T12-12 RUNNING
+server: T12-12 sent to worker 0 (1/1 busy)
+server: T12-11 DONE 0
+server: connection
+server: T12-12 DONE 0
+server: dispatch T12-13 prio=9 eff=9 waited=8s
+server: T12-13 RUNNING
+server: T12-13 sent to worker 0 (1/1 busy)
+server: T12-15 QUEUED (timeout 30, prio 9) sleep 4
+server: connection
+server: T12-16 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-14 prio=9 eff=9 waited=8s
+server: T12-14 RUNNING
+server: T12-14 sent to worker 0 (1/1 busy)
+server: T12-13 DONE 0
+server: connection
+server: T12-17 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-2 prio=0 eff=9 waited=48s
+server: T12-2 RUNNING
+server: T12-2 sent to worker 0 (1/1 busy)
+server: T12-14 DONE 0
+server: T12-2 DONE 0
+server: dispatch T12-15 prio=9 eff=9 waited=8s
+server: T12-15 RUNNING
+server: T12-15 sent to worker 0 (1/1 busy)
+server: connection
+server: T12-18 QUEUED (timeout 30, prio 9) sleep 4
+server: dispatch T12-16 prio=9 eff=9 waited=8s
+server: T12-16 RUNNING
+server: T12-16 sent to worker 0 (1/1 busy)
+server: T12-15 DONE 0
+server: T12-16 DONE 0
+server: dispatch T12-17 prio=9 eff=9 waited=8s
+server: T12-17 RUNNING
+server: T12-17 sent to worker 0 (1/1 busy)
+server: T12-17 DONE 0
+server: dispatch T12-18 prio=9 eff=9 waited=8s
+server: T12-18 RUNNING
+server: T12-18 sent to worker 0 (1/1 busy)
+server: T12-18 DONE 0

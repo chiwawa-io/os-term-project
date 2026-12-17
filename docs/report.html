@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Job runner - SOC 3010 term project, team 12</title>
+<!-- Source of report.pdf. Owner: Operations and report.
+     To rebuild: open in Chrome, Print, Save as PDF, A4, no headers and footers. -->
+<style>
+@page { size: A4; margin: 17mm 18mm 16mm; }
+body { font: 9.6pt/1.4 Georgia, "Times New Roman", serif; color: #111; margin: 0; }
+h1 { font-size: 17pt; margin: 0 0 1mm; }
+.by { color: #444; margin: 0 0 4mm; }
+h2 { font-size: 12.8pt; margin: 5.5mm 0 1.6mm; break-after: avoid; }
+p { margin: 0 0 2.2mm; }
+code, pre { font-family: Menlo, Consolas, monospace; font-size: 7.8pt; }
+pre { background: #f4f4f2; border: .3mm solid #ddd; padding: 2mm 2.6mm; margin: 1.4mm 0 2.6mm;
+      line-height: 1.36; break-inside: avoid; }
+pre b { background: #ffe9a8; font-weight: bold; }
+table { border-collapse: collapse; width: 100%; margin: 1.4mm 0 2.8mm; break-inside: avoid; font-size: 8.9pt; }
+th, td { border-bottom: .25mm solid #ccc; text-align: left; padding: 1mm 2mm 1mm 0; vertical-align: top; }
+th { border-bottom: .4mm solid #555; }
+td:first-child { white-space: nowrap; }
+ol { margin: 0 0 2.4mm; padding-left: 6mm; }
+li { margin-bottom: .8mm; }
+svg { display: block; width: 100%; margin: 1mm 0 2mm; }
+svg text { font-family: Helvetica, Arial, sans-serif; fill: #111; }
+</style>
+</head>
+<body>
+<h1>Job runner</h1>
+<p class="by">SOC 3010 Operating Systems, term project &middot; Inha University in Tashkent, Fall 2026 &middot; Team 12</p>
+
+<h2>1. Design in one diagram</h2>
+<svg viewBox="0 0 720 318" role="img" aria-label="Client, server on machine 1, worker on machine 2">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#111"/></marker></defs>
+  <g fill="none" stroke="#111">
+    <rect x="1" y="96" width="118" height="92" rx="4"/>
+    <rect x="218" y="22" width="232" height="290" rx="4" stroke="#888" stroke-dasharray="5 4"/>
+    <rect x="548" y="22" width="171" height="290" rx="4" stroke="#888" stroke-dasharray="5 4"/>
+    <rect x="230" y="50" width="208" height="180" rx="4"/>
+    <rect x="560" y="50" width="147" height="250" rx="4"/>
+  </g>
+  <g fill="#f4f4f2" stroke="#999">
+    <rect x="242" y="78" width="184" height="38"/><rect x="242" y="124" width="184" height="46"/><rect x="242" y="178" width="184" height="42"/>
+    <rect x="230" y="256" width="98" height="44"/><rect x="340" y="256" width="98" height="44"/>
+    <rect x="572" y="78" width="123" height="58"/><rect x="572" y="170" width="100" height="44"/><rect x="572" y="240" width="123" height="48"/>
+  </g>
+  <g stroke="#111" stroke-width="1.4" fill="none">
+    <path d="M119 142H229" marker-start="url(#a)" marker-end="url(#a)"/>
+    <path d="M439 107H559" marker-start="url(#a)" marker-end="url(#a)"/>
+    <path d="M279 230V255" marker-end="url(#a)"/><path d="M389 230V255" marker-end="url(#a)"/>
+    <path d="M610 136V169" marker-end="url(#a)"/><path d="M610 214V239" marker-end="url(#a)"/>
+    <path d="M684 240V137" marker-end="url(#a)"/>
+  </g>
+  <g font-size="11">
+    <text x="218" y="15" font-weight="bold">Machine 1</text><text x="548" y="15" font-weight="bold">Machine 2</text>
+    <text x="12" y="118" font-weight="bold" font-size="13">client</text><text x="12" y="138">submit, status,</text><text x="12" y="152">cancel, fetch</text><text x="12" y="174" fill="#555">on any machine</text>
+    <text x="242" y="69" font-weight="bold" font-size="13">server</text>
+    <text x="250" y="94" font-weight="bold">one thread per connection</text><text x="250" y="109">a silent client blocks only itself</text>
+    <text x="250" y="141" font-weight="bold">job table, one mutex</text><text x="250" y="158">every change: set_state()</text>
+    <text x="250" y="195" font-weight="bold">policy: next_job()</text><text x="250" y="211">priority with aging</text>
+    <text x="238" y="274" font-weight="bold">jobs.log</text><text x="238" y="290">the journal</text>
+    <text x="348" y="274" font-weight="bold">out/&lt;id&gt;</text><text x="348" y="290">job output</text>
+    <text x="572" y="69" font-weight="bold" font-size="13">worker</text>
+    <text x="580" y="95" font-weight="bold">one poll() loop</text><text x="580" y="111">K slots, deadlines,</text><text x="580" y="126">SIGCHLD, SIGTERM</text>
+    <text x="580" y="188" font-weight="bold">run_job(): fork</text><text x="580" y="204">setpgid, dup2</text>
+    <text x="580" y="259" font-weight="bold">sh -c "&lt;cmd&gt;"</text><text x="580" y="276">own process group</text>
+    <text x="679" y="156" text-anchor="end" font-size="10">pipe</text>
+    <text x="124" y="119" font-size="10">TCP, one request</text><text x="124" y="133" font-size="10">per connection</text>
+    <text x="499" y="72" text-anchor="middle" font-size="10">TCP, one</text><text x="499" y="85" text-anchor="middle" font-size="10">connection for</text><text x="499" y="98" text-anchor="middle" font-size="10">the worker's life</text>
+    <text x="499" y="125" text-anchor="middle" font-size="10">&rarr; RUN, KILL</text><text x="499" y="140" text-anchor="middle" font-size="10">&larr; HELLO, REPORT</text>
+  </g>
+</svg>
+<p>The server is the only program that knows the state of a job. The worker and the client both connect to it, so only the
+server's address must be known. The worker keeps nothing on disk: if it crashes, the server puts its jobs back in the queue.</p>
+<p>We ran the server and the worker on two separate Ubuntu 24.04 systems. They were two Docker containers on one computer,
+each with its own IP address, files and processes, joined by a virtual network. A job that prints its
+<code>hostname</code> printed <code>worker</code>, and the client fetched that line from <code>server</code>. The steps
+are in <code>docs/TWO_MACHINES.md</code>.</p>
+
+<h2>2. The protocol</h2>
+<p>Every message is one line of text that ends in <code>\n</code>, at most 4096 bytes. The first line tells the server who
+connected: <code>HELLO</code> is a worker, anything else is a client.</p>
+<table>
+<tr><th style="width:15%">Direction</th><th style="width:43%">Message</th><th>Meaning or answer</th></tr>
+<tr><td>client &rarr; server</td><td><code>SUBMIT &lt;timeout&gt; &lt;prio&gt; &lt;cmd&gt;</code></td><td>the new id, <code>T12-7</code>, sent after the job is on the disk</td></tr>
+<tr><td></td><td><code>STATUS &lt;id&gt;</code></td><td><code>T12-7 DONE 0</code>, or <code>T12-7 UNKNOWN</code></td></tr>
+<tr><td></td><td><code>CANCEL &lt;id&gt;</code></td><td><code>CANCELLED</code>, <code>ALREADY FINISHED</code> or <code>UNKNOWN</code> after the id</td></tr>
+<tr><td></td><td><code>FETCH &lt;id&gt;</code></td><td><code>OUT &lt;n&gt;</code> + n bytes, or <code>NOT FINISHED</code> or <code>UNKNOWN</code> after the id</td></tr>
+<tr><td>server &rarr; client</td><td><code>ERR &lt;text&gt;</code></td><td>the request was malformed or could not be saved</td></tr>
+<tr><td>worker &rarr; server</td><td><code>HELLO &lt;K&gt;</code></td><td>I can run K jobs at once</td></tr>
+<tr><td></td><td><code>REPORT &lt;id&gt; &lt;n&gt; &lt;STATE&gt;</code> + n bytes</td><td>the job ended; here is its output; one slot is free</td></tr>
+<tr><td>server &rarr; worker</td><td><code>RUN &lt;id&gt; &lt;timeout&gt; &lt;cmd&gt;</code></td><td>start this job; sent only when a slot is free</td></tr>
+<tr><td></td><td><code>KILL &lt;id&gt;</code></td><td>the job was cancelled</td></tr>
+</table>
+<p><b>How the answer to a fetch ends.</b> After exactly <code>n</code> bytes. It does not end at a <code>\n</code>, because the
+output may contain any bytes, and not at EOF, because then a broken connection would look like a complete answer. If the
+connection closes before <code>n</code> bytes have come, the client prints <code>client: connection lost</code> and exits
+with 4. TCP is a stream, so one <code>write</code> is not one <code>read</code>: both sides read in a loop until the line
+or the <code>n</code> bytes are complete.</p>
+
+<h2>3. The policy and a trace that proves it</h2>
+<p>The queued job with the highest effective priority, <code>min(9, prio + seconds waited / 5)</code> rounded down, runs first, and
+the job submitted earlier wins a tie. So urgent jobs go first, but every waiting job reaches 9 after at most 45 seconds,
+and from then on no newer job can overtake it.</p>
+<p>The trace is from a real run on the two machines with one worker and K=1. While <code>T12-2</code> (priority 0) and
+<code>T12-3</code> (priority 5) waited, a script submitted a new priority 9 job every 4 seconds, and each of those ran
+for 4 seconds.</p>
+<pre>server: dispatch T12-1 prio=0 eff=0 waited=0s       the queue was empty
+server: dispatch T12-4 prio=9 eff=9 waited=4s       newer than T12-2 and T12-3, but first
+server: dispatch T12-5 prio=9 eff=9 waited=8s
+server: dispatch T12-6 prio=9 eff=9 waited=8s
+server: dispatch T12-7 prio=9 eff=9 waited=8s
+<b>server: dispatch T12-3 prio=5 eff=9 waited=20s</b>      5 + 20/5 = 9, and it is older than T12-8
+server: dispatch T12-8 prio=9 eff=9 waited=8s
+   ... T12-9 to T12-13, all prio=9 eff=9 waited=8s
+server: dispatch T12-14 prio=9 eff=9 waited=8s
+<b>server: dispatch T12-2 prio=0 eff=9 waited=48s</b>      0 + 48/5 = 9, and it is older than T12-15
+server: dispatch T12-15 prio=9 eff=9 waited=8s</pre>
+<p>The notes on the right are ours. With pure priority, <code>T12-2</code> would starve for as long as priority 9 jobs
+kept coming. The full log is <code>docs/policy_trace.log</code>, and <code>docs/policy_trace.sh</code> repeats the run.</p>
+
+<h2>4. Part 2: the journal</h2>
+<p><code>jobs.log</code> is a text file that only grows, one line per change: <code>SUBMIT &lt;id&gt; &lt;timeout&gt;
+&lt;prio&gt; &lt;time&gt; &lt;cmd&gt;</code> or <code>STATE &lt;id&gt; &lt;state&gt;</code>.</p>
+<p><b>Write first, then answer.</b> With the mutex held, the server appends the line and calls <code>fsync</code>, then
+changes the table, and only then answers the client or sends <code>RUN</code>. So an id that the client has seen is always
+on the disk. The output of a job is written to <code>out/&lt;id&gt;</code> before the line with its final state.</p>
+<p><b>At start</b> the server does this, in order:</p>
+<ol>
+<li>reads <code>jobs.log</code> line by line and applies each line to the table, ignoring a torn last line;</li>
+<li>puts every job that was <code>RUNNING</code> back to <code>QUEUED</code>;</li>
+<li>continues the ids from the number of jobs + 1, so no id is used twice;</li>
+<li>only now listens on the port.</li>
+</ol>
+<p>On the two machines we killed the server with <code>kill -9</code> while <code>T12-22</code> was running and
+<code>T12-23</code> was queued, and started both programs again. The server printed <code>replayed 66 lines (0 skipped): 23
+jobs, 1 requeued</code>, and both jobs finished. The journal shows that <code>T12-22</code> was started twice:</p>
+<pre>SUBMIT T12-22 30 0 1797444757 sleep 5; echo survived
+STATE T12-22 RUNNING
+SUBMIT T12-23 10 0 1797444757 echo queued
+<b>STATE T12-22 RUNNING</b>                                 after the restart
+STATE T12-22 DONE 0
+STATE T12-23 RUNNING
+STATE T12-23 DONE 0</pre>
+<p><b>A command that must not run twice.</b> For <code>echo</code> a second run is harmless. For
+<code>echo paid &gt;&gt; payments.txt</code> or a bank transfer it is not: the server cannot know how far the first run
+got, because its <code>REPORT</code> never came. Such a command must itself check whether its work is already done.</p>
+<p><b>Why <code>fsync</code>.</b> After <code>kill -9</code> the operating system is still alive and writes its buffers to
+the disk. After a power cut it is not, and only what <code>fsync</code> has pushed to the disk remains.</p>
+
+<h2>5. One real failure</h2>
+<p><b>What we saw (12 December).</b> Row 12 of our test script stops the server with <code>SIGTERM</code> and starts it
+again. Alone it passed. In the full run it failed: <code>FAIL row 12: ./server 5000 did not start again</code>, and the new
+server had not printed a single line.</p>
+<p><b>Cause.</b> The script waited a fixed 0.5 s for the server to start. After rows 1 to 11 the journal had 363 lines, and
+the server replays it before it listens, reading one byte per <code>read()</code>. From a Windows disk in WSL that took
+1.4 s; from the Linux disk, 13 ms. The server was correct, but the test asked too early.</p>
+<p><b>Fix.</b> The script now waits for the line <code>server: listening on port 5000</code>, for at most 5 s. The lesson:
+wait for the event, not for a time that was enough on one computer. On 16 December a fresh clone on Ubuntu 24.04 built
+without warnings, and all 13 rows passed (39 checks). Two more bugs are described in <code>tests/BUGS.md</code>.</p>
+
+<h2>6. Who owns what</h2>
+<table>
+<tr><th style="width:29%">Component</th><th style="width:16%">Owner</th><th>Files</th></tr>
+<tr><td>Durability and recovery</td><td>Behzod (leader)</td><td><code>src/server.c</code>, <code>docs/JOURNAL.md</code></td></tr>
+<tr><td>Worker and limits</td><td>Sunnat</td><td><code>src/worker.c</code></td></tr>
+<tr><td>Protocol and client</td><td>Ilya</td><td><code>src/client.c</code>, <code>src/proto.[ch]</code>, <code>src/common.h</code>, <code>docs/PROTOCOL.md</code></td></tr>
+<tr><td>Scheduler and policy</td><td>Akbar</td><td><code>src/policy.[ch]</code>, <code>tests/policy_test.c</code></td></tr>
+<tr><td>Testing and load</td><td>Kamoliddin</td><td><code>tests/check.sh</code>, <code>tests/BUGS.md</code></td></tr>
+<tr><td>Operations and report</td><td>Bahodur</td><td><code>Makefile</code>, <code>README.md</code>, <code>.gitignore</code>, <code>docker/</code>, <code>docs/TWO_MACHINES.md</code>, <code>docs/report.html</code>, <code>report.pdf</code></td></tr>
+</table>
+</body>
+</html>
